@@ -41,9 +41,11 @@
  */
 
 #include "verilog2vhdl.h"
-void yyerror(char *s);
+void yyerror(const char *s);
 
 %}
+
+%define parse.error detailed
 
 %token     T_CELLDEFINE
 %token     T_DEFINE
@@ -58,6 +60,7 @@ void yyerror(char *s);
 %token     T_UNDEF
 
 %token     T_ALWAYS
+%token     T_ALWAYS_IMPLICIT
 %token     T_AND
 %token     T_ARROW
 %token     T_ASSIGN
@@ -98,6 +101,7 @@ void yyerror(char *s);
 %token     T_GENERATE
 %token     T_GENERIC
 %token     T_GENERIC_ID
+%token     T_GENVAR
 %token     T_GT
 %token     T_IF
 %token     T_INITIAL
@@ -127,6 +131,10 @@ void yyerror(char *s);
 %token     T_OR
 %token     T_OUTPUT
 %token     T_PARAMETER
+%token     T_PACKAGE
+%token     T_ENDPACKAGE
+%token     T_IMPORT
+%token     T_SCOPE
 %token     T_PLUS
 %token     T_POSEDGE
 %token     T_RBRACE
@@ -174,6 +182,7 @@ void yyerror(char *s);
 %token     N_ALWAYS_ASYNCRONE_SEQUENCE
 %token     N_ALWAYS_BODIES_GENERIC
 %token     N_ALWAYS_COMBINATIONAL
+%token     N_ALWAYS_IMPLICIT
 %token     N_ALWAYS_SEQUENCE
 %token     N_ALWAYS_SYNCRONE_SEQUENCE
 %token     N_ALWAYS_UNCONDITIONAL
@@ -203,6 +212,8 @@ void yyerror(char *s);
 %token     N_FOREVER
 %token     N_FORK
 %token     N_FUNCTION_CALL
+%token     N_GENERIC_PARAMETER
+%token     N_ASSIGN_GENERIC
 %token     N_FUNCTION_DEFINITION
 %token     N_IFDEF_CASE
 %token     N_IFDEF_MAP
@@ -242,35 +253,25 @@ void yyerror(char *s);
 %token     N_VARIABLE_ASSIGN_DELAY
 %token     N_VARIABLE_DELAY_ASSIGN
 %token     N_VARIABLE_PROCESS
+%token     N_UMINUS
+%token     N_UPLUS
 %token     N_WHILE
 
-%left      T_LOGIC_AND
+%right     T_SELECT
 %left      T_LOGIC_OR
+%left      T_LOGIC_AND
 %right     T_LOGIC_NOT
-%nonassoc  T_LOGIC_NEQ
-%nonassoc  T_LOGIC_EQ
-%left      T_AND
-%left      T_NAND
-%left      T_OR
-%left      T_NOR
-%left      T_XOR
-%left      T_XNOR
-%nonassoc  T_GE
-%nonassoc  T_GT
-%nonassoc  T_LE
-%nonassoc  T_LS
+%left      T_OR T_NOR
+%left      T_XOR T_XNOR
+%left      T_AND T_NAND
+%left      T_LOGIC_NEQ T_LOGIC_EQ
+%left      T_GE T_GT T_LE T_LS
 %nonassoc  T_EQ
-%nonassoc  T_LSHIFT
-%nonassoc  T_RSHIFT
+%left      T_LSHIFT T_RSHIFT
 %right     T_NOT
-%left      T_PLUS
-%left      T_MINUS
-%left      T_DIV
+%left      T_PLUS T_MINUS
+%left      T_DIV T_MULT T_MOD
 %left      T_EXP
-%left      T_MULT
-%left      T_MOD
-%left      N_UPLUS
-%left      N_UMINUS
 
 %%
 
@@ -288,6 +289,14 @@ project
     {
       $$ = $1; SetNext($$,$2);
     }
+  | package_definition project
+    {
+      $$ = $1; SetNext($$,$2);
+    }
+  | package_definition
+    {
+      $$ = $1;
+    }
   | module_definitions
     {
       $$ = $1; SetNext($$,NULLCELL);
@@ -298,12 +307,34 @@ project
     }
   ;
 
+package_definition
+  : T_PACKAGE T_ID T_SEMICOLON package_parameters T_ENDPACKAGE
+    {  /* T_PACKAGE info0=name, info1=parameter declarations */
+      $$ = $1; SetInfo0($$,$2); SetInfo1($$,$4);
+      FreeTcell($3); FreeTcell($5);
+    }
+  ;
+
+package_parameters
+  : parameter_data_types package_parameters
+    {
+      $$ = $1; SetNext($$,$2);
+    }
+  | T_PARAMETER T_INTEGER parameter_assign_list T_SEMICOLON package_parameters
+    {
+      $$ = $1; SetInfo1($$,$3); SetNext($$,$5);
+      FreeTcell($2); FreeTcell($4);
+    }
+  | %empty
+    { $$ = NULLCELL; }
+  ;
+
 module_definitions
   : T_MODULE module_entity T_ENDMODULE
-    {  /* T_MODULE info1=entity, info2=body */
+    {  /* T_MODULE info0=endmodule, info1=entity, info2=body */
       $$ = $1; SetInfo1($$,$2);
       SetLine($$,CellLine($1));
-      FreeTcell($3);
+      SetInfo0($$,$3);
 
       SetSig($$,SigListTop); SigListTop = MakeNewSigList();  /* reset signal list */
       SetCmp($$,ComponentListTop); ComponentListTop = MakeNewComponentList();  /* reset type list */
@@ -311,10 +342,10 @@ module_definitions
       /* reset line list ... unnecessary (common to all modules) */
     }
   | T_MODULE module_entity module_items_list T_ENDMODULE
-    {  /* T_MODULE info1=entity, info2=body */
+    {  /* T_MODULE info0=endmodule, info1=entity, info2=body */
       $$ = $1; SetInfo1($$,$2); SetInfo2($$,$3);
       SetLine($$,CellLine($1));
-      FreeTcell($4);
+      SetInfo0($$,$4);
 
       SetSig($$,SigListTop); SigListTop = MakeNewSigList();  /* reset signal list */
       SetCmp($$,ComponentListTop); ComponentListTop = MakeNewComponentList();  /* reset type list */
@@ -338,6 +369,21 @@ module_entity
     {  /* N_FULL_ENTITY info0=name, info1=list */
       $$ = MallocTcell(N_FULL_ENTITY,(char *)NULL,CellLine($1)); SetInfo0($$,$1); SetInfo1($$,NULLCELL);
       FreeTcell($2);
+    }
+  | T_ID T_GENERIC T_LPARENTESIS compact_data_type_declarations_list T_RPARENTESIS T_LPARENTESIS T_RPARENTESIS T_SEMICOLON
+    {  /* N_COMPACT_ENTITY info0=name, info1=list(generic) */
+      $$ = MallocTcell(N_COMPACT_ENTITY,(char *)NULL,CellLine($1)); SetInfo0($$,$1); SetInfo1($$,$4);
+      FreeTcell($2); FreeTcell($3); FreeTcell($5); FreeTcell($6); FreeTcell($7); FreeTcell($8);
+    }
+  | T_ID T_GENERIC T_LPARENTESIS compact_data_type_declarations_list T_RPARENTESIS T_SEMICOLON
+    {  /* N_COMPACT_ENTITY info0=name, info1=list(generic) */
+      $$ = MallocTcell(N_COMPACT_ENTITY,(char *)NULL,CellLine($1)); SetInfo0($$,$1); SetInfo1($$,$4);
+      FreeTcell($2); FreeTcell($3); FreeTcell($5); FreeTcell($6);
+    }
+  | T_ID T_GENERIC T_LPARENTESIS compact_data_type_declarations_list T_RPARENTESIS T_LPARENTESIS port_names_top T_RPARENTESIS T_SEMICOLON
+    {  /* N_FULL_ENTITY info0=name, info1=list(port), info2=list(generic) */
+      $$ = MallocTcell(N_FULL_ENTITY,(char *)NULL,CellLine($5)); SetInfo0($$,$1); SetInfo1($$,$7); SetInfo2($$,$4);
+      FreeTcell($2); FreeTcell($3); FreeTcell($5); FreeTcell($6); FreeTcell($8); FreeTcell($9);
     }
   | T_ID T_GENERIC T_LPARENTESIS compact_data_type_declarations_list T_RPARENTESIS T_LPARENTESIS compact_data_type_declarations_list T_RPARENTESIS T_SEMICOLON
     {  /* N_COMPACT_ENTITY info0=name, info1=list(generic), info2=list(port) */
@@ -423,12 +469,8 @@ port_names
 
 module_items_list
   : module_items module_items_list
-    {  /* (module_items will already be a list if module_items == declarations) */
-      TREECELL *ptr;
-      $$ = $1;
-      for (ptr = $1; NextCell(ptr) != NULLCELL; ptr = NextCell(ptr))
-        ;
-      SetNext(ptr,$2);
+    {
+      $$ = $1; SetNext($$,$2);
     }
   | module_items
     {
@@ -437,35 +479,9 @@ module_items_list
   ;
 
 module_items
-  : full_data_type_declarations_list
+  : full_data_type_declarations
     {
-      register TCELLPNT  ptr;
       $$ = $1;
-      for (ptr = $$; ptr != NULLCELL; ptr = NextCell(ptr)) {
-        Boolean  isinp, isout, issig;
-        isinp  = isout  = issig  = False;
-        switch (CellType(ptr)) {
-        case T_INPUT:
-          isinp  = True;
-          break;
-        case T_OUTPUT:
-          isout  = True;
-          break;
-        case T_INOUT:
-          isinp  = True;
-          isout  = True;
-          break;
-        case T_REG:
-          issig  = True;
-          break;
-        case T_WIRE:
-          issig  = True;
-          break;
-        }
-        //if (CellType(ptr) != T_PARAMETER && RegisterSignal(SigListTop, ptr, issig, isinp, isout) == False) {
-          //fprintfError("Duplicate signal name (VHDL code is case insensitive).", CellLine(ptr));
-        //}
-      }
     }
   | module_body
     {
@@ -481,6 +497,15 @@ module_body
   | primitive_instances
     {
       $$ = $1; SetNext($$,NULLCELL);
+    }
+  | T_IMPORT T_ID T_SEMICOLON
+    {  /* T_IMPORT info0=qualified member */
+      $$ = $1; SetInfo0($$,$2); FreeTcell($3);
+    }
+  | T_IMPORT T_ID T_SCOPE T_MULT T_SEMICOLON
+    {  /* T_IMPORT info0=package name, info1=wildcard */
+      $$ = $1; SetInfo0($$,$2); SetInfo1($$,$4);
+      FreeTcell($3); FreeTcell($5);
     }
   | generate_blocks
     {
@@ -595,6 +620,10 @@ full_data_type_declarations
     {
       $$ = $1; SetNext($$,NULLCELL);
     }
+  | T_GENVAR port_names T_SEMICOLON
+    {  /* genvar is declared implicitly by a VHDL generate loop */
+      $$ = $1; SetInfo0($$,$2); FreeTcell($3);
+    }
   ;
 
 compact_data_type_declarations
@@ -604,7 +633,10 @@ compact_data_type_declarations
     }
   | compact_parameter_data_types
     {
-      $$ = $1; SetNext($$,NULLCELL);
+      $$ = $1; SetType($$,N_GENERIC_PARAMETER); SetNext($$,NULLCELL);
+      for (TCELLPNT param = CellInfo1($$); param != NULLCELL; param = NextCell(param)) {
+        SetType(param,N_ASSIGN_GENERIC);
+      }
     }
   ;
 
@@ -1204,28 +1236,25 @@ parameter_assign_list
   ;
 
 range
+  : dimension
+    {
+      $$ = $1;
+    }
+  | dimension range
+    {
+      $$ = $1; SetNext($$,$2);
+    }
+  ;
+
+dimension
   : T_LBRAKET expression T_COLON expression T_RBRAKET
     {  /* N_RANGE info0=from, info1=to */
       $$ = $1; SetType($$,N_RANGE); SetInfo0($$,$2); SetInfo1($$,$4);
-      SetLine($$,CellLine($1));
       FreeTcell($3); FreeTcell($5);
     }
-  | T_LBRAKET expression T_COLON expression T_RBRAKET T_LBRAKET expression T_COLON expression T_RBRAKET
-    {  /* N_RANGE info0=from, info1=to, info2=from, info3=to */
-      $$ = $1; SetType($$,N_RANGE); SetInfo0($$,$2); SetInfo1($$,$4); SetInfo0($$,$7); SetInfo1($$,$9);
-      SetLine($$,CellLine($1));
-      FreeTcell($3); FreeTcell($5); FreeTcell($6); FreeTcell($8); FreeTcell($10);
-    }
-  | T_LBRAKET expression T_COLON expression T_RBRAKET T_LBRAKET expression T_COLON expression T_RBRAKET T_LBRAKET expression T_COLON expression T_RBRAKET
-    {  /* N_RANGE info0=from, info1=to, info2=from, info3=to */
-      $$ = $1; SetType($$,N_RANGE); SetInfo0($$,$2); SetInfo1($$,$4); SetInfo0($$,$7); SetInfo1($$,$9); SetInfo1($$,$12); SetInfo1($$,$14);
-      SetLine($$,CellLine($1));
-      FreeTcell($3); FreeTcell($5); FreeTcell($6); FreeTcell($8); FreeTcell($10); FreeTcell($11); FreeTcell($13); FreeTcell($15);
-    }
   | T_LBRAKET expression T_RBRAKET
-    {  /* N_RANGE info0=from, info1=to(N_NULL) */
-      $$ = $1; SetType($$,N_RANGE); SetInfo0($$,$2); SetInfo1($$,NULLCELL);
-      SetLine($$,CellLine($1));
+    {  /* N_RANGE info0=index */
+      $$ = $1; SetType($$,N_RANGE); SetInfo0($$,$2);
       FreeTcell($3);
     }
   ;
@@ -1810,15 +1839,19 @@ initial_part
 unconditional_part
   : T_ALWAYS T_AT T_LPARENTESIS T_MULT T_RPARENTESIS always_body_generic
     {  /* N_ALWAYS_UNCONDITIONAL info0=body */
-      $$ = $1; SetType($$,N_ALWAYS_UNCONDITIONAL); SetInfo0($$,$6);
+      $$ = $1; SetType($$,N_ALWAYS_IMPLICIT); SetInfo0($$,$6);
       SetLine($$,CellLine($1));
-      FreeTcell($2); FreeTcell($3); FreeTcell($5);
+      FreeTcell($2); FreeTcell($3); FreeTcell($4); FreeTcell($5);
     }
   | T_ALWAYS T_AT T_MULT always_body_generic
     {  /* N_ALWAYS_UNCONDITIONAL info0=body */
-      $$ = $1; SetType($$,N_ALWAYS_UNCONDITIONAL); SetInfo0($$,$4);
+      $$ = $1; SetType($$,N_ALWAYS_IMPLICIT); SetInfo0($$,$4);
       SetLine($$,CellLine($1));
-      FreeTcell($2);
+      FreeTcell($2); FreeTcell($3);
+    }
+  | T_ALWAYS_IMPLICIT always_body_generic
+    {  /* N_ALWAYS_IMPLICIT info0=body */
+      $$ = $1; SetType($$,N_ALWAYS_IMPLICIT); SetInfo0($$,$2);
     }
   | T_ALWAYS T_BEGIN always_bodies T_END
     {  /* N_ALWAYS_UNCONDITIONAL info0=body */
@@ -2284,7 +2317,7 @@ always_bodies_generic
 always_body_generic
   : T_BEGIN T_COLON T_ID always_bodies T_END
     {
-      $$ = $4;
+      $$ = $4; SetInfo5($$,$3);
       FreeTcell($1); FreeTcell($2); FreeTcell($5);
     }
   | T_BEGIN T_BEGIN always_bodies T_END T_END
@@ -2299,7 +2332,7 @@ always_body_generic
     }
   | T_BEGIN T_COLON T_ID always_body T_END
     {
-      $$ = $4;
+      $$ = $4; SetInfo5($$,$3);
       FreeTcell($1); FreeTcell($2); FreeTcell($5);
     }
   | T_BEGIN T_BEGIN always_body T_END T_END
@@ -2464,7 +2497,15 @@ case_top
     }
   | case_item case_top
     {
-      $$ = $1; SetNext($$,$2);
+      if (CellType(CellInfo0($1)) == T_DEFAULT) {
+        TCELLPNT ptr;
+        $$ = $2;
+        for (ptr = $$; NextCell(ptr) != NULLCELL; ptr = NextCell(ptr))
+          ;
+        SetNext(ptr,$1);
+      } else {
+        $$ = $1; SetNext($$,$2);
+      }
     }
   | case_item
     {
@@ -2488,17 +2529,13 @@ case_item
     {  /* N_CASE info0=condition, info1=body */
       $$ = $2; SetType($$,N_CASE); SetInfo0($$,$1); SetInfo1($$,$3);
       SetLine($$,CellLine($1));
+      FreeTcell($4);
     }
   | T_DEFAULT T_BEGIN always_body T_END
     {  /* N_CASE info0=condition, info1=body */
       $$ = $2; SetType($$,N_CASE); SetInfo0($$,$1); SetInfo1($$,$3);
       SetLine($$,CellLine($1));
-    }
-  | T_DEFAULT T_COLON T_BEGIN always_body T_BEGIN always_body T_END T_END
-    {  /* N_CASE info0=condition, info1=body */
-      $$ = $2; SetType($$,N_CASE); SetInfo0($$,$1); SetInfo1($$,$4);
-      SetLine($$,CellLine($1));
-      FreeTcell($3); FreeTcell($5);
+      FreeTcell($4);
     }
   | T_DEFAULT T_COLON always_body_generic
     {  /* N_CASE info0=condition, info1=body */
@@ -2524,8 +2561,8 @@ case_item
     }
   | T_DEFAULT T_COLON T_SEMICOLON
     {  /* N_CASE info0=condition, info1=body(N_NULL) */
-      $$ = $2; SetType($$,N_CASE); SetInfo0($$,$1); SetInfo1($$,MallocTcell(N_NULL,NULLSTR,CellLine($2)));
-      SetLine($$,CellLine($1));
+      $$ = $2; SetType($$,N_CASE); SetInfo0($$,$1); SetInfo1($$,$3);
+      SetType($3,N_NULL); SetLine($$,CellLine($1));
     }
   | T_DEFAULT T_COLON
     {  /* N_CASE info0=condition, info1=body(N_NULL) */
@@ -2660,6 +2697,12 @@ for_initialization
     {
       $$ = $2;
       FreeTcell($1); FreeTcell($3);
+    }
+  | T_GENVAR T_ID T_EQ expression
+    {  /* N_FOR_INITIALIZATION, info0=name, info1=expression */
+      $$ = $1; SetType($$,N_FOR_INITIALIZATION); SetInfo0($$,$2); SetInfo1($$,$4);
+      SetLine($$,CellLine($4));
+      FreeTcell($3);
     }
   ;
 
@@ -2953,37 +2996,37 @@ function_definitions
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range, info2=declarations, info3=body */
       $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$4); SetInfo1($$,$3); SetInfo2($$,$6); SetInfo3($$,$7);
       SetLine($$,CellLine($1));
-      FreeTcell($5); FreeTcell($8);
+      FreeTcell($2); FreeTcell($5); FreeTcell($8);
     }
   | T_FUNCTION T_AUTOMATIC T_ID T_SEMICOLON full_data_type_declarations_list always_bodies_generic T_ENDFUNCTION
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range(N_NULL), info2=declarations, info3=body */
-      $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$3); SetInfo1($$,NULLCELL); SetInfo2($$,$5); SetInfo3($$,$7);
+      $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$3); SetInfo1($$,NULLCELL); SetInfo2($$,$5); SetInfo3($$,$6);
       SetLine($$,CellLine($1));
-      FreeTcell($4); FreeTcell($7);
+      FreeTcell($2); FreeTcell($4); FreeTcell($7);
     }
   | T_FUNCTION T_AUTOMATIC range T_ID T_SEMICOLON always_bodies_generic T_ENDFUNCTION
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range, info2=declarations(N_NULL), info3=body */
       $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$4); SetInfo1($$,$3); SetInfo2($$,NULLCELL); SetInfo3($$,$6);
       SetLine($$,CellLine($1));
-      FreeTcell($5); FreeTcell($7);
+      FreeTcell($2); FreeTcell($5); FreeTcell($7);
     }
   | T_FUNCTION T_AUTOMATIC T_ID T_SEMICOLON always_bodies_generic T_ENDFUNCTION
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range(N_NULL), info2=declarations(N_NULL), info3=body */
       $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$3); SetInfo1($$,NULLCELL); SetInfo2($$,NULLCELL); SetInfo3($$,$5);
       SetLine($$,CellLine($1));
-      FreeTcell($4); FreeTcell($6);
+      FreeTcell($2); FreeTcell($4); FreeTcell($6);
     }
   | T_FUNCTION T_AUTOMATIC T_INTEGER T_ID T_SEMICOLON full_data_type_declarations_list always_bodies_generic T_ENDFUNCTION
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range(N_NULL), info2=declarations, info3=body */
       $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$4); SetInfo1($$,$6); SetInfo2($$,NULLCELL); SetInfo3($$,$7);
       SetLine($$,CellLine($1));
-      FreeTcell($5); FreeTcell($8);
+      FreeTcell($2); FreeTcell($5); FreeTcell($8);
     }
   | T_FUNCTION T_AUTOMATIC T_INTEGER T_ID T_SEMICOLON always_bodies_generic T_ENDFUNCTION
     {  /* N_FUNCTION_DEFINITION info0=name, info1=out range(N_NULL), info2=declarations(N_NULL), info3=body */
       $$ = $1; SetType($$,N_FUNCTION_DEFINITION); SetInfo0($$,$4); SetInfo1($$,NULLCELL); SetInfo2($$,NULLCELL); SetInfo3($$,$6);
       SetLine($$,CellLine($1));
-      FreeTcell($5); FreeTcell($7);
+      FreeTcell($2); FreeTcell($5); FreeTcell($7);
     }
   ;
 
@@ -3005,24 +3048,24 @@ expression_list
   ;
 
 expression
-  : expression T_LOGIC_OR expression
-    {
-      $$ = $2; SetInfo0($$,$1); SetInfo1($$,$3);
-      SetLine($$,CellLine($3));
-    }
-  | condexpression
-    {
-      $$ = $1;
-    }
-  ;
-
-condexpression
-  : expression T_SELECT expression T_COLON expression
+  : logicorexpression T_SELECT expression T_COLON expression
     {  /* T_SELECT info0=condition, info1=then, info2=else */
       $$ = $2; SetInfo0($$,$1); SetInfo1($$,$3); SetInfo2($$,$5);
       ConvertParen2Dummy($$);
       SetLine($$,CellLine($5));
       FreeTcell($4);
+    }
+  | logicorexpression
+    {
+      $$ = $1;
+    }
+  ;
+
+logicorexpression
+  : logicorexpression T_LOGIC_OR logicandexpression
+    {
+      $$ = $2; SetInfo0($$,$1); SetInfo1($$,$3);
+      SetLine($$,CellLine($3));
     }
   | logicandexpression
     {
@@ -3153,19 +3196,6 @@ addexpression
       $$ = $2; SetInfo0($$,$1); SetInfo1($$,$3);
       SetLine($$,CellLine($3));
     }
-  | T_MINUS T_DECDIGIT  %prec N_UMINUS
-    {
-      char  *newstr;
-      $$ = $2; FreeTcell($1);
-      newstr = (char *)malloc(sizeof (char) * (strlen(CellStr($2)) + 2));
-      sprintf(newstr, "-%s", CellStr($2));
-      free(CellStr($2));
-      CellStr($2) = newstr;
-    }
-  | T_PLUS T_DECDIGIT    %prec N_UPLUS
-    {
-      $$ = $2; FreeTcell($1);
-    }
   | multexpression
     {
       $$ = $1;
@@ -3200,42 +3230,52 @@ multexpression
   ;
 
 notexpression
-  : T_NOT literal
+  : T_PLUS notexpression
+    {
+      $$ = $1; SetType($$,N_UPLUS); SetInfo0($$,$2);
+      SetLine($$,CellLine($2));
+    }
+  | T_MINUS notexpression
+    {
+      $$ = $1; SetType($$,N_UMINUS); SetInfo0($$,$2);
+      SetLine($$,CellLine($2));
+    }
+  | T_NOT notexpression
     {
       $$ = $1; SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_LOGIC_NOT literal
+  | T_LOGIC_NOT notexpression
     {
       $$ = $1; SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_AND literal
+  | T_AND notexpression
     {  /* N_REDUCTION_AND info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_AND); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_OR literal
+  | T_OR notexpression
     {  /* N_REDUCTION_OR info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_OR); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_XOR literal
+  | T_XOR notexpression
     {  /* N_REDUCTION_XOR info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_XOR); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_NAND literal
+  | T_NAND notexpression
     {  /* N_REDUCTION_NAND info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_NAND); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_NOR literal
+  | T_NOR notexpression
     {  /* N_REDUCTION_NOR info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_NOR); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_XNOR literal
+  | T_XNOR notexpression
     {  /* N_REDUCTION_XNOR info0=expression */
       $$ = $1; SetType($$,N_REDUCTION_XNOR); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
@@ -3363,9 +3403,16 @@ expression_worm
     }
   | T_LBRACE expression T_LBRACE expression_list T_RBRACE T_RBRACE
     {  /* N_COPY_SIGNAL info0=copy times, info1=expression */
-      $$ = $1; SetType($$,N_COPY_SIGNAL); SetInfo0($$,$2); SetInfo1($$,$4);
+      $$ = $1; SetType($$,N_COPY_SIGNAL); SetInfo0($$,$2);
+      if (NextCell($4) == NULLCELL) {
+        SetInfo1($$,CellInfo0($4));
+        FreeTcell($4);
+        FreeTcell($3);
+      } else {
+        SetType($3,N_CONCATENATION); SetInfo0($3,$4); SetInfo1($$,$3);
+      }
       SetLine($$,CellLine($6));
-      FreeTcell($3); FreeTcell($5); FreeTcell($6);
+      FreeTcell($5); FreeTcell($6);
     }
   | T_LBRACE expression signal_name T_RBRACE
     {  /* N_COPY_SIGNAL info0=copy times, info1=expression */
@@ -3407,11 +3454,6 @@ signal_name
       $$ = $1; SetType($$,N_SIGNAL_WIDTH); SetInfo0($$,$2);
       SetLine($$,CellLine($2));
     }
-  | T_ID range range
-    {  /* N_SIGNAL_WIDTH info0=range, info1=range */
-      $$ = $1; SetType($$,N_SIGNAL_WIDTH); SetInfo0($$,$2); SetInfo1($$,$3);
-      SetLine($$,CellLine($2));
-    }
   ;
 
 common_compiler_directives
@@ -3449,6 +3491,7 @@ timescale_part
   : T_TIMESCALE T_NATDIGIT T_ID T_DIV T_NATDIGIT T_ID
     {  /* T_TIMESCALE */
       $$ = $1; SetType($$,N_TIMESCALE_DIRECTIVE);
+      FreeTcell($2); FreeTcell($3); FreeTcell($4); FreeTcell($5); FreeTcell($6);
     }
   ;
 
@@ -3629,13 +3672,11 @@ void fprintfError(char *s, int line)  // (unuse yylexlinenum for line number)
   fprintf(stderr, "ERROR: in line %d, %s\n", line, s);
 }
 
-void yyerror(char *s)
+void yyerror(const char *s)
 {
   ParseError = True;
   if (*s == '$')
-    fprintf(stderr, "ERROR: in line %d, %s\n", yylexlinenum, s + 1);
-  else
-    fprintf(stderr, "ERROR: parse error in line %d\n", yylexlinenum);
-    return;
+    s++;
+  fprintf(stderr, "ERROR: in line %d, %s\n", yylexlinenum, s);
 }
 // end of file

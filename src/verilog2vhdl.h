@@ -40,6 +40,7 @@
  */
 
 #ifndef V2VHD_H
+#define V2VHD_H
 
 //////////////////////////////////////////////////////////////////////
 // Change below if necessary
@@ -210,7 +211,7 @@ extern int      yylex_linenum;
 #include "verilogparse.tab.h"  // this sentence must be after the above definition of YYSTYPE
 extern int      yyparse();
 extern int      yylexlinenum;
-extern void     yyerror(char *);
+extern void     yyerror(const char *);
 
 // for debug
 #define YYDEBUG 0
@@ -243,7 +244,6 @@ extern void           FreeCommentList(COMMENTLIST *);
 extern void           RegisterComment(COMMENTLIST *, char *, int *);
 extern LINELIST       *MakeNewLineList(void);
 extern void           FreeLineList(LINELIST *);
-extern void           RegisterLine(LINELIST *, char *, char);
 
 extern Boolean   IsOutput(SIGLIST *, char *);
 extern void      ConvertCondexp2If(TCELLPNT, int, TCELLPNT);

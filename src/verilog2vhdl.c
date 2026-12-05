@@ -41,13 +41,20 @@
 
 #include "verilog2vhdl.h"
 
-#define TMPFNAME "verilog2vhdl.tmp"
-#define PASS1_FNAME "___v2v_vhdl_tmp___.txt"
+#include <errno.h>
+#include <limits.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define max(x, y) (((x) > (y)) ? (x) : (y))
 #define topchar(s) (*(s))
 #define lastchar(s) (*(s + (strlen(s) - 1)))
 
+static int SysidA;
+static Boolean HasPackages;
+static TCELLPNT ModuleBody, ModulePorts, ModuleGenerics, PackageOwner;
+static int PackageDepth;
 int SysidC;
 int SysidJ;
 int SysidG;
@@ -144,9 +151,8 @@ TCELLPNT CopyTcell(TCELLPNT src) {
   CellInfo4(retval) = CellInfo4(src);
   CellInfo5(retval) = CellInfo5(src);
 
-  // CellSig(retval) = NULLSIG; // CAUTION: uncopy signal list
-  // CellCmp(retval) = NULLCMP; // CAUTION: uncopy component
-  // list
+  SetSig(retval, NULLSIG);
+  SetCmp(retval, NULLCMP);
 
   return (retval);
 }
@@ -458,7 +464,11 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
   // linenum: HDL line number (NOTE: pointer to int value)
   void RegisterComment(COMMENTLIST * top, char *str, int *linenum) {
     register COMMENTLIST *ptr;
-    register char *newbuf;
+    char *buf, *dest;
+    const char *src;
+    Boolean block = (*str == '/' && str[1] == '*') ? True : False;
+    size_t length = strlen(str);
+
     if (top == (COMMENTLIST *)NULL)
       return;
 
@@ -468,57 +478,42 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       ;
 
     CommentLine(ptr) = *linenum;
-    newbuf = (char *)malloc(strlen(str) * 4 + 10); // "*4 + 10" ... margin
-    if (*str == '/' && *(str + 1) == '/') {        // single line comment
-      register char *src, *dist;
-      dist = newbuf;
-      sprintf(dist, "--");
-      dist += 2;
-      src = str + 2;
-      for (; *src != '\0';) {
-        if (*src == '\n')
-          (*linenum) += 1;
-        *dist++ = *src++;
-      }
-      *dist = '\0';
-    } else if (*str == '/' &&
-               *(str + 1) == '*') { // traditional-C like comments
-      register char *src, *dist;
-      dist = newbuf;
-      sprintf(dist, "--");
-      dist += 2;
-      src = str + 2;
-
-      for (; *src != '*' || *(src + 1) != '/';) {
-        if (*src == 0x0D) {
-          *dist++ = *src++;
-          continue;
-        } else if (*src == 0x0A) {
-          *dist++ = *src++;
-          if (*(src + 1) != '\0') {
-            *dist++ = '-';
-            *dist++ = '-';
-          }
-          (*linenum) += 1;
-        } else {
-          *dist++ = *src++;
-        }
-      }
-
-      for (; *src != '\0';) {
-        *dist++ = *src++;
-        if (*src == '\n')
-          (*linenum) += 1;
-      }
-      *dist = '\0';
-    } else { // (if empty lines)
-      strcpy(newbuf, str);
-      (*linenum) += strlen(str);
+    buf = (char *)malloc(length * 3 + 2);
+    if (buf == NULLSTR) {
+      fprintf(stderr, "INTERNAL ERROR: malloc failure in RegisterComment()\n");
+      exit(EXIT_FAILURE);
     }
 
-    CommentStr(ptr) = (char *)malloc(strlen(newbuf) + 1);
-    strcpy(CommentStr(ptr), newbuf);
-    free(newbuf);
+    src = str;
+    dest = buf;
+    if (*src == '/') {
+      *dest++ = '-';
+      *dest++ = '-';
+      src += 2;
+    }
+
+    while (*src != '\0') {
+      if (block == True && *src == '*' && src[1] == '/') {
+        src += 2;
+        block = False;
+        continue;
+      }
+      if (*src == '\r') {
+        src++;
+        continue;
+      }
+      if ((*dest++ = *src++) == '\n') {
+        (*linenum)++;
+        if (block == True) {
+          *dest++ = '-';
+          *dest++ = '-';
+        }
+      }
+    }
+    if (dest != buf && dest[-1] != '\n')
+      *dest++ = '\n';
+    *dest = '\0';
+    CommentStr(ptr) = buf;
 
     CommentPrn(ptr) = False;
     NextComment(ptr) = MakeNewCommentList();
@@ -633,6 +628,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case N_PARENTESIS:
     case N_DUMMY:
+    case N_UPLUS:
+    case N_UMINUS:
     case T_NOT:
     case T_LOGIC_NOT:
       return (UsedSignalinIfCond(CellInfo0(top), signal));
@@ -660,13 +657,42 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     if (top == NULLCELL)
       return;
     for (ptr = top; ptr != NULLCELL; ptr = NextCell(ptr)) {
-      CellType(ptr) = N_SIGNAL_LIST;
+      if (CellType(ptr) == N_EXPRESSION_LIST)
+        CellType(ptr) = N_SIGNAL_LIST;
     }
   }
 
   //////////////////////////////////////////////////////////////////////
   // evaluate expressions and etc
   //////////////////////////////////////////////////////////////////////
+
+  // Read an unsigned decimal integer, ignoring Verilog digit separators.
+  static Boolean readDecimal(const char *start, const char *end, int *result) {
+    int value = 0;
+    Boolean hasdigit = False;
+
+    for (; start != end; start++) {
+      if (*start == '_')
+        continue;
+      if (*start < '0' || *start > '9' || value > (INT_MAX - (*start - '0')) / 10)
+        return (False);
+      value = value * 10 + (*start - '0');
+      hasdigit = True;
+    }
+    if (hasdigit == True)
+      *result = value;
+    return (hasdigit);
+  }
+
+  // Return the declared width of a sized literal.
+  static int literalWidth(const char *str) {
+    const char *quote = strchr(str, '\'');
+    int width;
+
+    if (quote == NULLSTR || readDecimal(str, quote, &width) == False || width == 0)
+      return (-1);
+    return (width);
+  }
 
   // evaluate signal-width of expression
   // parameter:
@@ -679,6 +705,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     switch (CellType(top)) {
     case N_DUMMY:
     case N_PARENTESIS:
+    case N_UPLUS:
+    case N_UMINUS:
     case T_NOT: /* T_NOT */
       return (EvalExpWidth(CellInfo0(top)));
 
@@ -731,19 +759,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case T_OCTDIGIT: /* T_OCTDIGIT */
     case T_DECDIGIT: /* T_DECDIGIT */
     case T_HEXDIGIT: /* T_HEXDIGIT */
-      break;
+      return (32);
 
     case T_WIDTH_BINDIGIT: /* T_WIDTH_BINDIGIT */
     case T_WIDTH_OCTDIGIT: /* T_WIDTH_OCTDIGIT */
     case T_WIDTH_DECDIGIT: /* T_WIDTH_DECDIGIT */
     case T_WIDTH_HEXDIGIT: /* T_WIDTH_HEXDIGIT */
-    {
-      register int retval = 0;
-      register char *ptr;
-      for (ptr = CellStr(top); *ptr != '\'' && *ptr != '\0'; ptr++)
-        retval = (retval * 10) + (*ptr - '0');
-      return (retval);
-    }
+      return (literalWidth(CellStr(top)));
 
     case T_PARAMETER_BINDIGIT: /* T_PARAMETER_BINDIGIT */
     case T_PARAMETER_OCTDIGIT: /* T_PARAMETER_OCTDIGIT */
@@ -760,20 +782,21 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_COPY_SIGNAL: /* N_COPY_SIGNAL info0=copy times, info1=expr */
       if (EvalExpValue(CellInfo0(top), &lval) == False)
         return (-1);
-      if ((rval = EvalExpWidth(CellInfo1(top))) < 0)
+      if ((rval = EvalExpWidth(CellInfo1(top))) < 0 || lval < 0 ||
+          __builtin_mul_overflow(lval, rval, &lval))
         return (-1);
-      return (lval * rval);
+      return (lval);
 
     case N_CONCATENATION: /* N_CONCATENATION info0=list */
     {
       // check expression-list
       register TCELLPNT ptr;
-      register int retval, val;
+      int retval, val;
       for (ptr = CellInfo0(top), retval = 0; ptr != NULLCELL;
            ptr = NextCell(ptr)) {
-        if ((val = EvalExpWidth(CellInfo0(ptr))) < 0)
+        if ((val = EvalExpWidth(CellInfo0(ptr))) < 0 ||
+            __builtin_add_overflow(retval, val, &retval))
           return (-1);
-        retval += val;
       }
       return (retval);
     }
@@ -800,191 +823,120 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
   // ret:    Pointer to result variable
   // return: True if evaluating value is successful without overflow.
   Boolean EvalExpValue(TCELLPNT top, int *ret) {
-    int lval, rval;
+    int lval, rval, result;
     if (top == NULLCELL)
       return (False);
 
     switch (CellType(top)) {
     case N_DUMMY:
     case N_PARENTESIS:
+    case N_UPLUS:
       return (EvalExpValue(CellInfo0(top), ret));
 
-    case T_PLUS: /* T_PLUS */
+    case N_UMINUS:
+      if (EvalExpValue(CellInfo0(top), &lval) == False ||
+          __builtin_sub_overflow(0, lval, &result))
+        return (False);
+      break;
+
+    case T_PLUS:
+    case T_MINUS:
+    case T_MULT:
+    case T_DIV:
+    case T_MOD:
+    case T_EXP:
       if (EvalExpValue(CellInfo0(top), &lval) == False ||
           EvalExpValue(CellInfo1(top), &rval) == False)
         return (False);
-      *ret = lval + rval;
-      return (True);
 
-    case T_MINUS: /* T_MINUS */
-      if (EvalExpValue(CellInfo0(top), &lval) == False ||
-          EvalExpValue(CellInfo1(top), &rval) == False)
-        return (False);
-      *ret = lval - rval;
-      return (True);
-
-    case T_DIV: /* T_DIV */
-      if (EvalExpValue(CellInfo0(top), &lval) == False ||
-          EvalExpValue(CellInfo1(top), &rval) == False)
-        return (False);
-      if (rval == 0)
-        return (False);
-      *ret = lval / rval;
-      return (True);
-
-    case T_EXP: /* T_EXP */
-      if (EvalExpValue(CellInfo0(top), &lval) == False ||
-          EvalExpValue(CellInfo1(top), &rval) == False)
-        return (False);
-      //*ret = pow(lval, rval);
-      return (True);
-
-    case T_MOD: /* T_MOD */
-      if (EvalExpValue(CellInfo0(top), &lval) == False ||
-          EvalExpValue(CellInfo1(top), &rval) == False)
-        return (False);
-      if (rval == 0)
-        return (False);
-      *ret = lval % rval;
-      return (True);
-
-    case T_MULT: /* T_MULT */
-      if (EvalExpValue(CellInfo0(top), &lval) == False ||
-          EvalExpValue(CellInfo1(top), &rval) == False)
-        return (False);
-      *ret = lval * rval;
-      return (True);
-
-    case T_NATDIGIT: /* T_NATDIGIT */
-    {
-      register int retval;
-      register int width;
-      register char *ptr;
-      Boolean flag = False; // plus
-      for (ptr = CellStr(top), retval = 0, width = 0; *ptr != '\0'; ptr++) {
-        if (*ptr == '-') {
-          if (flag == False)
-            flag = True; // minus
-          else
-            flag = False;
-          continue;
+      switch (CellType(top)) {
+      case T_PLUS:
+        if (__builtin_add_overflow(lval, rval, &result))
+          return (False);
+        break;
+      case T_MINUS:
+        if (__builtin_sub_overflow(lval, rval, &result))
+          return (False);
+        break;
+      case T_MULT:
+        if (__builtin_mul_overflow(lval, rval, &result))
+          return (False);
+        break;
+      case T_DIV:
+      case T_MOD:
+        if (rval == 0 || (lval == INT_MIN && rval == -1))
+          return (False);
+        result = CellType(top) == T_DIV ? lval / rval : lval % rval;
+        break;
+      default: // T_EXP
+        if (rval < 0)
+          return (False);
+        result = 1;
+        while (rval != 0) {
+          if ((rval & 1) && __builtin_mul_overflow(result, lval, &result))
+            return (False);
+          rval /= 2;
+          if (rval != 0 && __builtin_mul_overflow(lval, lval, &lval))
+            return (False);
         }
-        retval = (retval * 10) + (*ptr - '0');
-        width += 4; // (less than or equal to 4bit)
-        if (width > 31)
-          return (False); // (overflow)
+        break;
       }
-      if (flag == True)
-        *ret = retval * (-1);
+      break;
+
+    case T_NATDIGIT:
+      return (readDecimal(CellStr(top), CellStr(top) + strlen(CellStr(top)), ret));
+
+    case T_WIDTH_BINDIGIT:
+    case T_WIDTH_OCTDIGIT:
+    case T_WIDTH_DECDIGIT:
+    case T_WIDTH_HEXDIGIT:
+    {
+      const char *ptr = strchr(CellStr(top), '\'') + 2;
+      int width = literalWidth(CellStr(top));
+      unsigned int value = 0, mask;
+      unsigned int base;
+
+      if (width < 1)
+        return (False);
+      if (width >= (int)(sizeof(value) * CHAR_BIT))
+        mask = UINT_MAX;
       else
-        *ret = retval;
-      return (True);
-    }
-
-    case T_BINDIGIT: /* T_BINDIGIT */
-    case T_OCTDIGIT: /* T_OCTDIGIT */
-    case T_DECDIGIT: /* T_DECDIGIT */
-    case T_HEXDIGIT: /* T_HEXDIGIT */
-      break;
-
-    case T_WIDTH_BINDIGIT: /* T_WIDTH_BINDIGIT */
-    {
-      register int retval;
-      register int width;
-      register char *ptr;
-      for (width = 0, ptr = CellStr(top); *ptr != '\'' && *ptr != '\0'; ptr++)
-        width = (width * 10) + (*ptr - '0');
-      if (width > 31)
-        return (False); // (overflow)
-      if (*ptr != '\0') // (*ptr == '\'')
-        ptr++;
-      if (*ptr != '\0') // (*ptr == 'b')
-        ptr++;
-      for (retval = 0; *ptr != '\0'; ptr++)
-        retval = (retval * 2) + (*ptr - '0');
-      *ret = retval;
-      return (True);
-    }
-
-    case T_WIDTH_OCTDIGIT: /* T_WIDTH_OCTDIGIT */
-    {
-      register int retval;
-      register int width;
-      register char *ptr;
-      for (width = 0, ptr = CellStr(top); *ptr != '\'' && *ptr != '\0'; ptr++)
-        width = (width * 10) + (*ptr - '0');
-      if (width > 31)
-        return (False); // (overflow)
-      if (*ptr != '\0') // (*ptr == '\'')
-        ptr++;
-      if (*ptr != '\0') // (*ptr == 'd')
-        ptr++;
-      for (retval = 0; *ptr != '\0'; ptr++)
-        retval = (retval * 8) + (*ptr - '0');
-      *ret = retval;
-      return (True);
-    }
-
-    case T_WIDTH_DECDIGIT: /* T_WIDTH_DECDIGIT */
-    {
-      register int retval;
-      register int width;
-      register char *ptr;
-      for (width = 0, ptr = CellStr(top); *ptr != '\'' && *ptr != '\0'; ptr++)
-        width = (width * 10) + (*ptr - '0');
-      if (width > 31)
-        return (False); // (overflow)
-      if (*ptr != '\0') // (*ptr == '\'')
-        ptr++;
-      if (*ptr != '\0') // (*ptr == 'd')
-        ptr++;
-      for (retval = 0; *ptr != '\0'; ptr++)
-        retval = (retval * 10) + (*ptr - '0');
-      *ret = retval;
-      return (True);
-    }
-
-    case T_WIDTH_HEXDIGIT: /* T_WIDTH_HEXDIGIT */
-    {
-      register int retval;
-      register int width;
-      register char *ptr;
-      for (width = 0, ptr = CellStr(top); *ptr != '\'' && *ptr != '\0'; ptr++)
-        width = (width * 10) + (*ptr - '0');
-      if (width > 31)
-        return (False); // (overflow)
-      if (*ptr != '\0') // (*ptr == '\'')
-        ptr++;
-      if (*ptr != '\0') // (*ptr == 'h')
-        ptr++;
-      for (retval = 0; *ptr != '\0'; ptr++) {
-        if ('0' <= *ptr && *ptr <= '9')
-          retval = (retval * 16) + (*ptr - '0');
-        else if ('a' <= *ptr && *ptr <= 'f')
-          retval = (retval * 16) + (*ptr - 'a' + 10);
-        else if ('A' <= *ptr && *ptr <= 'F')
-          retval = (retval * 16) + (*ptr - 'A' + 10);
+        mask = (1U << width) - 1U;
+      switch (CellType(top)) {
+      case T_WIDTH_BINDIGIT: base = 2; break;
+      case T_WIDTH_OCTDIGIT: base = 8; break;
+      case T_WIDTH_DECDIGIT: base = 10; break;
+      default: base = 16; break;
       }
-      *ret = retval;
-      return (True);
+
+      for (; *ptr != '\0'; ptr++) {
+        unsigned int digit;
+        if (*ptr == '_')
+          continue;
+        if (*ptr >= '0' && *ptr <= '9')
+          digit = *ptr - '0';
+        else if (*ptr >= 'A' && *ptr <= 'F')
+          digit = *ptr - 'A' + 10;
+        else if (*ptr >= 'a' && *ptr <= 'f')
+          digit = *ptr - 'a' + 10;
+        else
+          return (False);
+        if (digit >= base || (mask == UINT_MAX && value > (UINT_MAX - digit) / base))
+          return (False);
+        value = (value * base + digit) & mask;
+      }
+      if (value > INT_MAX)
+        return (False);
+      result = (int)value;
+      break;
     }
-
-    case T_PARAMETER_BINDIGIT: /* T_PARAMETER_BINDIGIT */
-    case T_PARAMETER_OCTDIGIT: /* T_PARAMETER_OCTDIGIT */
-    case T_PARAMETER_DECDIGIT: /* T_PARAMETER_DECDIGIT */
-    case T_PARAMETER_HEXDIGIT: /* T_PARAMETER_HEXDIGIT */
-      break;
-
-    case T_GENERIC_BINDIGIT: /* T_GENERIC_BINDIGIT */
-    case T_GENERIC_OCTDIGIT: /* T_GENERIC_OCTDIGIT */
-    case T_GENERIC_DECDIGIT: /* T_GENERIC_DECDIGIT */
-    case T_GENERIC_HEXDIGIT: /* T_GENERIC_HEXDIGIT */
-      break;
 
     default:
-      break;
+      return (False);
     }
-    return (False);
+
+    *ret = result;
+    return (True);
   }
 
   // check if an output signal is referred in expressions etc.
@@ -999,6 +951,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     switch (CellType(top)) {
     case N_DUMMY:
     case N_PARENTESIS:
+    case N_UPLUS:
+    case N_UMINUS:
     case T_NOT:            /* T_NOT */
     case T_LOGIC_NOT:      /* T_LOGIC_NOT */
     case N_REDUCTION_AND:  /* N_REDUCTION_AND info0=expression */
@@ -1048,6 +1002,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case N_CONCATENATION: /* N_CONCATENATION info0=list */
     case N_FUNCTION_CALL: /* N_FUNCTION_CALL info0=list */
+    case N_EXPRESSION_DOT_LIST:
     {
       TCELLPNT ptr; // N_EXPRESSION_LIST or N_EXPRESSION_LIST
       for (ptr = CellInfo0(top); ptr != NULLCELL; ptr = NextCell(ptr)) {
@@ -1174,72 +1129,6 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     }
   }
 
-  // print component declarations
-  // parameter:
-  // fp:     Output file pointer
-  // cmptop: Top of component list
-  // indent: number of tabs
-  void fprintfComponentDeclarations(FILE * fp, COMPONENTLIST * cmptop,
-                                    int indent) {
-    register COMPONENTLIST *cmpptr;
-    register TCELLPNT paramptr;
-
-    if (cmptop == NULLCMP)
-      return;
-    for (cmpptr = cmptop; NextCmp(cmpptr) != (COMPONENTLIST *)NULL;
-         cmpptr = NextCmp(cmpptr)) {
-      fprintfTab(fp, indent);
-      fprintf(fp, "component %s\n", CmpStr(cmpptr));
-
-      if (CellInfo2(CmpTree(cmpptr)) != NULLCELL) {
-        // generic
-        fprintfTab(fp, indent);
-        fprintf(fp, "generic (\n");
-
-        for (paramptr = CellInfo2(CmpTree(cmpptr)); paramptr != NULLCELL;
-             paramptr = NextCell(paramptr)) {
-          fprintfTab(fp, indent + 1);
-          fprintf(fp, "? : std_logic_vector(? downto 0) := ?");
-
-          if (NextCell(paramptr) != NULLCELL)
-            fprintf(fp, ";\n");
-          else
-            fprintf(fp, "\n");
-        }
-
-        fprintfTab(fp, indent);
-        fprintf(fp, ");\n");
-      }
-
-      // print ports
-      fprintfTab(fp, indent);
-      fprintf(fp, "port (\n");
-      for (paramptr = CellInfo3(CmpTree(cmpptr)); paramptr != NULLCELL;
-           paramptr = NextCell(paramptr)) {
-        if (CellType(paramptr) == N_EXPRESSION_LIST) {
-          fprintfTab(fp, indent + 1);
-          fprintf(fp, "? : std_logic_vector(? downto ?)");
-        } else { // N_MAP_LIST
-          fprintfTab(fp, indent + 1);
-          fprintf(fp, "%s : std_logic_vector(? downto 0)",
-                  CellStr(CellInfo0(paramptr)));
-        }
-
-        if (NextCell(paramptr) != NULLCELL)
-          fprintf(fp, ";\n");
-        else
-          fprintf(fp, "\n");
-      }
-
-      fprintfTab(fp, indent);
-      fprintf(fp, ");\n");
-
-      fprintfTab(fp, indent);
-      fprintf(fp, "end component;\n");
-      fprintf(fp, "\n");
-    }
-  }
-
   // print comments
   // parameter:
   // fp:      Output file pointer
@@ -1272,6 +1161,345 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     return (retval);
   }
 
+  // Print a based literal with Verilog's zero extension and truncation.
+  static void fprintfLiteral(FILE *fp, TCELLPNT top, int logic) {
+    const char *str = CellStr(top);
+    const char *base = strchr(str, '\'') + 1;
+    const char *digit = base + 1;
+    size_t length = strlen(digit), used = 0, capacity, i;
+    int width = base == str + 1 ? 32 : literalWidth(str);
+    int group = 0;
+    char pad = '0', *bits;
+
+    if (width < 1) {
+      fprintfError("Invalid literal width.", CellLine(top));
+      return;
+    }
+    switch (*base) {
+    case 'b': case 'B': group = 1; break;
+    case 'o': case 'O': group = 3; break;
+    case 'h': case 'H': group = 4; break;
+    }
+
+    // Store only supplied bits, least significant first. VHDL pads the rest.
+    capacity = length > (size_t)width / 4 ? (size_t)width : length * 4;
+    bits = (char *)malloc(capacity);
+    if (bits == NULLSTR) {
+      fprintfError("Can not allocate literal bits.", CellLine(top));
+      return;
+    }
+    if (group == 0 && (*digit < '0' || *digit > '9')) {
+      pad = *digit == 'x' || *digit == 'X' ? 'X' : 'Z';
+      bits[used++] = pad;
+    } else if (group == 0) {
+      for (; *digit != '\0'; digit++) {
+        unsigned int carry;
+        if (*digit == '_')
+          continue;
+        carry = *digit - '0';
+        for (i = 0; i < used; i++) {
+          carry += (bits[i] - '0') * 10;
+          bits[i] = '0' + (carry & 1U);
+          carry >>= 1;
+        }
+        while (carry != 0 && used < capacity) {
+          bits[used++] = '0' + (carry & 1U);
+          carry >>= 1;
+        }
+      }
+    } else {
+      for (i = length; i > 0 && used < capacity; i--) {
+        int bit, value;
+        char ch = digit[i - 1];
+
+        if (ch == '_')
+          continue;
+        if (ch == 'x' || ch == 'X')
+          pad = 'X';
+        else if (ch == 'z' || ch == 'Z' || ch == '?')
+          pad = 'Z';
+        else
+          pad = '0';
+
+        if (ch >= '0' && ch <= '9')
+          value = ch - '0';
+        else if (ch >= 'a' && ch <= 'f')
+          value = ch - 'a' + 10;
+        else if (pad == '0')
+          value = ch - 'A' + 10;
+        else
+          value = 0;
+
+        for (bit = 0; bit < group && used < capacity; bit++)
+          bits[used++] = pad == '0' ? '0' + ((value >> bit) & 1) : pad;
+      }
+    }
+
+    if (logic != 0)
+      fprintf(fp, width == 1 ? "(" : "((or std_logic_vector'(");
+    if (width == 1) {
+      fprintf(fp, "'%c'", used == 0 ? pad : bits[0]);
+    } else {
+      if (used < (size_t)width)
+        fprintf(fp, "%d%sB", width, pad == '0' ? "" : "S");
+      fprintf(fp, "\"");
+      if (used == 0)
+        fprintf(fp, "%c", pad);
+      while (used > 0)
+        fprintf(fp, "%c", bits[--used]);
+      fprintf(fp, "\"");
+    }
+    if (logic != 0) {
+      if (width == 1)
+        fprintf(fp, " = '1')");
+      else
+        fprintf(fp, ")) = '1')");
+    }
+    free(bits);
+  }
+
+  // Find expressions that produce a single std_logic value.
+  static Boolean isScalarReplication(TCELLPNT top) {
+    if (top == NULLCELL)
+      return (False);
+    switch (CellType(top)) {
+    case N_PARENTESIS:
+    case N_DUMMY:
+      return (isScalarReplication(CellInfo0(top)));
+    case N_EXPRESSION_DOT_LIST:
+      return (NextCell(top) == NULLCELL && isScalarReplication(CellInfo0(top)) == True
+              ? True : False);
+    case T_WIDTH_BINDIGIT:
+    case T_WIDTH_OCTDIGIT:
+    case T_WIDTH_DECDIGIT:
+    case T_WIDTH_HEXDIGIT:
+      return (literalWidth(CellStr(top)) == 1 ? True : False);
+    default:
+      return (False);
+    }
+  }
+
+  // Short repeats can be written directly without a helper function.
+  static Boolean useReplicationHelper(TCELLPNT top) {
+    int count;
+    return (isScalarReplication(CellInfo1(top)) == False &&
+            (EvalExpValue(CellInfo0(top), &count) == False || count < 2 || count > 16)
+            ? True : False);
+  }
+
+  // Check for a replication expression in a module's statements.
+  static Boolean usesReplication(TCELLPNT top) {
+    for (; top != NULLCELL; top = NextCell(top)) {
+      if ((CellType(top) == N_COPY_SIGNAL && useReplicationHelper(top) == True) ||
+          usesReplication(CellInfo0(top)) == True ||
+          usesReplication(CellInfo1(top)) == True ||
+          usesReplication(CellInfo2(top)) == True ||
+          usesReplication(CellInfo3(top)) == True ||
+          usesReplication(CellInfo4(top)) == True ||
+          usesReplication(CellInfo5(top)) == True)
+        return (True);
+    }
+    return (False);
+  }
+
+  // Emit the overloads used to replicate a vector or a single bit.
+  static void fprintfReplication(FILE *fp) {
+    fprintf(fp, "  function \\v2v.replicate\\(count : natural; value : std_logic_vector)\n");
+    fprintf(fp, "    return std_logic_vector is\n");
+    fprintf(fp, "    variable result : std_logic_vector(count * value'length - 1 downto 0);\n");
+    fprintf(fp, "  begin\n");
+    fprintf(fp, "    for i in 1 to count loop\n");
+    fprintf(fp, "      result(i * value'length - 1 downto (i - 1) * value'length) := value;\n");
+    fprintf(fp, "    end loop;\n");
+    fprintf(fp, "    return result;\n");
+    fprintf(fp, "  end function;\n\n");
+    fprintf(fp, "  function \\v2v.replicate\\(count : natural; value : std_logic)\n");
+    fprintf(fp, "    return std_logic_vector is\n");
+    fprintf(fp, "    variable result : std_logic_vector(count - 1 downto 0) := (others => value);\n");
+    fprintf(fp, "  begin\n");
+    fprintf(fp, "    return result;\n");
+    fprintf(fp, "  end function;\n\n");
+  }
+
+  static void fprintfVHDL(FILE *fp, Boolean sw, TCELLPNT top, SIGLIST *signal,
+                          COMMENTLIST *com, COMPONENTLIST *cmp, int indent,
+                          int *flag0, TCELLPNT *flag1, int *flag2, char **flag3,
+                          int *flag4, int *flag5);
+
+  // Declare nested array types from the innermost dimension outwards.
+  static int fprintfArrayType(FILE *fp, TCELLPNT range, TCELLPNT packed, int indent) {
+    int inner = -1, type, flag0 = 0, flag2 = 0, flag4 = 0, flag5 = 0;
+    TCELLPNT flag1 = NULLCELL;
+    char *flag3 = NULLSTR;
+
+    if (range == NULLCELL) {
+      range = packed;
+      packed = NextCell(packed);
+    } else if (NextCell(range) != NULLCELL)
+      inner = fprintfArrayType(fp, NextCell(range), packed, indent);
+
+    if (inner < 0 && packed != NULLCELL && NextCell(packed) != NULLCELL)
+      inner = fprintfArrayType(fp, NULLCELL, packed, indent);
+    type = SysidA++;
+    fprintfTab(fp, indent);
+    fprintf(fp, "type v2v_array_%d_t is array (", type);
+    fprintfVHDL(fp, True, range, NULLSIG, NULL, NULLCMP, indent, &flag0,
+                &flag1, &flag2, &flag3, &flag4, &flag5);
+    fprintf(fp, ") of ");
+    if (inner >= 0)
+      fprintf(fp, "v2v_array_%d_t", inner);
+    else if (packed == NULLCELL)
+      fprintf(fp, "std_logic");
+    else {
+      fprintf(fp, "std_logic_vector(");
+      fprintfVHDL(fp, True, packed, NULLSIG, NULL, NULLCMP, indent, &flag0,
+                  &flag1, &flag2, &flag3, &flag4, &flag5);
+      fprintf(fp, ")");
+    }
+    fprintf(fp, ";\n");
+    return (type);
+  }
+
+  // A plain vector address needs conversion to an integer VHDL index.
+  static Boolean isVectorAddress(TCELLPNT address, TCELLPNT declarations) {
+    TCELLPNT name, packed;
+    int left, right;
+
+    while (address != NULLCELL &&
+           (CellType(address) == N_PARENTESIS ||
+            (CellType(address) == N_EXPRESSION_DOT_LIST && NextCell(address) == NULLCELL)))
+      address = CellInfo0(address);
+    if (address == NULLCELL || CellType(address) != N_SIGNAL)
+      return (False);
+
+    for (; declarations != NULLCELL; declarations = NextCell(declarations)) {
+      switch (CellType(declarations)) {
+      case T_INPUT:
+      case T_OUTPUT:
+      case T_INOUT:
+      case T_REG:
+      case T_WIRE:
+      case N_CONCURRENCE:
+        packed = CellInfo0(declarations);
+        if (packed != NULLCELL && CellInfo2(declarations) == NULLCELL &&
+            EvalExpValue(CellInfo0(packed), &left) == True &&
+            EvalExpValue(CellInfo1(packed), &right) == True &&
+            llabs((long long)left - right) < 31) {
+          for (name = CellInfo1(declarations); name != NULLCELL; name = NextCell(name)) {
+            if (CellType(name) == N_EXPRESSION_LIST &&
+                CellInfo0(name) != NULLCELL && CellStr(CellInfo0(name)) != NULLSTR &&
+                strcmp(CellStr(address), CellStr(CellInfo0(name))) == 0)
+              return (True);
+          }
+        }
+        break;
+      default:
+        break;
+      }
+    }
+    return (False);
+  }
+
+  // Find a constant imported into this module, or explicitly qualified.
+  static Boolean importsMember(const char *package, const char *member) {
+    TCELLPNT item;
+    size_t length = strlen(package);
+
+    if (PackageOwner != NULLCELL)
+      return (False);
+    for (item = ModuleBody; item != NULLCELL; item = NextCell(item)) {
+      const char *path;
+      if (CellType(item) != T_IMPORT)
+        continue;
+      path = CellStr(CellInfo0(item));
+      if (CellInfo1(item) != NULLCELL) {
+        if (!strcmp(path, package))
+          return (True);
+      } else if (!strncmp(path, package, length) && !strncmp(path + length, "::", 2) &&
+                 !strcmp(path + length + 2, member))
+        return (True);
+    }
+    return (False);
+  }
+
+  static Boolean scopeDeclares(const char *name, TCELLPNT declarations) {
+    TCELLPNT item, id;
+    for (; declarations != NULLCELL; declarations = NextCell(declarations)) {
+      switch (CellType(declarations)) {
+      case T_INPUT:
+      case T_OUTPUT:
+      case T_INOUT:
+      case T_REG:
+      case T_WIRE:
+      case T_INTEGER:
+      case N_CONCURRENCE:
+      case T_PARAMETER:
+      case N_GENERIC_PARAMETER:
+        for (item = CellInfo1(declarations); item != NULLCELL; item = NextCell(item)) {
+          id = CellInfo0(item);
+          if (id != NULLCELL && CellType(id) == N_EXPRESSION_DOT_LIST &&
+              NextCell(id) == NULLCELL)
+            id = CellInfo0(id);
+          if (id != NULLCELL && CellStr(id) != NULLSTR && !strcmp(CellStr(id), name))
+            return (True);
+        }
+        break;
+      default:
+        break;
+      }
+    }
+    return (False);
+  }
+
+  static TCELLPNT packageMember(const char *name, TCELLPNT *owner) {
+    const char *scope = strstr(name, "::");
+    const char *member = scope == NULLSTR ? name : scope + 2;
+    TCELLPNT pkg, decl, value, match = NULLCELL;
+
+    if (scope == NULLSTR && HasPackages == False)
+      return (NULLCELL);
+    if (scope == NULLSTR && PackageOwner == NULLCELL &&
+        (scopeDeclares(name, ModulePorts) == True ||
+         scopeDeclares(name, ModuleGenerics) == True ||
+         scopeDeclares(name, ModuleBody) == True))
+      return (NULLCELL);
+
+    for (pkg = ParseTreeTop; pkg != NULLCELL; pkg = NextCell(pkg)) {
+      const char *pkgname;
+      if (CellType(pkg) != T_PACKAGE)
+        continue;
+      pkgname = CellStr(CellInfo0(pkg));
+      if (scope != NULLSTR) {
+        if ((size_t)(scope - name) != strlen(pkgname) ||
+            strncmp(name, pkgname, scope - name) != 0)
+          continue;
+      } else if (pkg != PackageOwner && importsMember(pkgname, member) == False)
+        continue;
+
+      for (decl = CellInfo1(pkg); decl != NULLCELL; decl = NextCell(decl)) {
+        for (value = CellInfo1(decl); value != NULLCELL; value = NextCell(value)) {
+          TCELLPNT id = CellInfo0(value);
+          if (CellType(id) == N_EXPRESSION_DOT_LIST && NextCell(id) == NULLCELL)
+            id = CellInfo0(id);
+          if (CellStr(id) == NULLSTR || strcmp(CellStr(id), member))
+            continue;
+          if (match != NULLCELL) {
+            fprintf(stderr, "ERROR: ambiguous package constant %s\n", member);
+            ParseError = True;
+            return (NULLCELL);
+          }
+          match = CellInfo1(value);
+          *owner = pkg;
+        }
+      }
+    }
+    if (match == NULLCELL && scope != NULLSTR) {
+      fprintf(stderr, "ERROR: unknown package constant %s\n", name);
+      ParseError = True;
+    }
+    return (match);
+  }
+
   // print VHDL output
   // parameter:
   // fp: Output file pointer
@@ -1284,24 +1512,21 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
   // indent: Tab number
   // flag0:  Pointer to (int)flag0, required expression type:
   //logic(1) or arithmetic(0)
-  // flag1: Pointer to (int)flag1, general purpose variable: clock
-  //signal name (for always sentence)
+  // flag1: Pointer to clock edge node (for async reset)
   // flag2: Pointer to (int)flag2, general purpose variable:
   //inside(1) or outside(0) of always sentence
-  // flag3: Pointer to (int)flag3, general purpose variable:
-  //inside(funcname) or outside(NULL) of function definition
+  // flag3: Pointer to function name, or NULL outside a function
   // flag4: Pointer to (int)flag4, general purpose variable:
   //change name of referred output-signal (1) or not (0)
   // flag5: Pointer to (int)flag5, general purpose variable:
-  //inside(procname) or outside(NULL) of procedure definition
+  //inside(1) or outside(0) of procedure definition
   static void fprintfVHDL(FILE * fp, Boolean sw, TCELLPNT top, SIGLIST * signal,
                           COMMENTLIST * com, COMPONENTLIST * cmp, int indent,
-                          int *flag0, int *flag1, int *flag2, int *flag3,
+                          int *flag0, TCELLPNT *flag1, int *flag2, char **flag3,
                           int *flag4, int *flag5) {
     register int pre_flag0 = *flag0;
-    register int pre_flag1 = *flag1;
     register int pre_flag2 = *flag2;
-    register int pre_flag3 = *flag3;
+    register char *pre_flag3 = *flag3;
     register int pre_flag4 = *flag4;
     register int pre_flag5 = *flag5;
 
@@ -1323,7 +1548,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
 
       if (CellInfo2(top) == NULLCELL) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintfTab(fp, indent);
         else
           fprintfTab(fp, indent + 1);
@@ -1333,7 +1558,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (CellInfo2(top) != NULLCELL) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintfTab(fp, indent);
         else
           fprintfTab(fp, indent + 1);
@@ -1432,9 +1657,20 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                   flag2, flag3, flag4, flag5);
       break;
 
+    case T_PACKAGE:
+    case T_IMPORT:
+      fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
+                  flag2, flag3, flag4, flag5);
+      break;
+
     case T_MODULE: /* T_MODULE info1=entity, info2=body */
+      ModuleBody = CellInfo2(top);
+      ModulePorts = CellType(CellInfo1(top)) == N_COMPACT_ENTITY
+                    ? CellInfo2(CellInfo1(top)) : NULLCELL;
+      ModuleGenerics = CellType(CellInfo1(top)) == N_COMPACT_ENTITY
+                       ? CellInfo1(CellInfo1(top)) : CellInfo2(CellInfo1(top));
       *flag2 = 0;  // (outside of always sentence)
-      *flag3 = 0;  // (outside of function definition)
+      *flag3 = NULLSTR;  // (outside of function definition)
       *flag4 = 0;  // (unchange name of referred output signal)
       *flag5 = 0;  // (outside of procedure definition)
 
@@ -1448,7 +1684,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
-        fprintfComponentDeclarations(fp, CellCmp(top), indent + 1);
+        if (usesReplication(CellInfo2(top)) == True)
+          fprintfReplication(fp);
       //fprintfComment(fp, com, CellLine(CellInfo2(top)) - 1, indent); // print remaining comments
       }
 
@@ -1463,7 +1700,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintf(fp, "end RTL;\n");
         if (NextCell(top) != NULLCELL)
           fprintf(fp, "\n");
-        fprintfComment(fp, com, CellLine(top), indent); // print remaining comments
+        fprintfComment(fp, com, CellLine(CellInfo0(top)), indent); // print remaining comments
       }
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
@@ -1472,7 +1709,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case N_FUNCTION_DEFINITION: /* N_FUNCTION_DEFINITION info0=name, info1=out
                                    width, info2=declarations, info3=body */
-      *flag3 = (int)CellStr(CellInfo0(top)); // (inside of function definition)
+      *flag3 = CellStr(CellInfo0(top)); // (inside of function definition)
 
       if (sw == True) {
         fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
@@ -1487,7 +1724,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       if (sw == True) {
         fprintfTab(fp, indent);
         if (CellInfo1(top) == NULLCELL)
-          fprintf(fp, ") return std_logic\n");
+          fprintf(fp, ") return std_logic is\n");
         if (CellInfo1(top) != NULLCELL)
           fprintf(fp, ") return std_logic_vector is\n");
         fprintfTab(fp, indent + 1);
@@ -1516,14 +1753,14 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintf(fp, "end %s;\n\n", CellStr(CellInfo0(top)));
       }
 
-      *flag3 = 0; // (outside of function definition)
+      *flag3 = NULLSTR; // (outside of function definition)
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // (next module)
       break;
 
     case N_TASK_DEFINITION: /* N_TASK_DEFINITION info0=name, info1=declarations,
                                info2=body */
-      *flag5 = (int)CellStr(CellInfo0(top)); // (inside of procedure definition)
+      *flag5 = 1; // (inside of procedure definition)
 
       if (sw == True) {
         fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
@@ -1559,7 +1796,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     //////////////////////////////////////////////////////////////////////
     // entity
     //////////////////////////////////////////////////////////////////////
-    case N_FULL_ENTITY: /* N_FULL_ENTITY info0=name, info1=list */
+    case N_FULL_ENTITY: /* N_FULL_ENTITY info0=name, info1=list(port), info2=list(generic) */
       if (sw == True) {
         fprintf(fp, "library ieee;\n");
         fprintfTab(fp, indent);
@@ -1572,6 +1809,14 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (sw == True) {
+        if (CellInfo2(top) != NULLCELL) {
+          fprintfTab(fp, indent + 1);
+          fprintf(fp, "generic (\n");
+          fprintfVHDL(fp, sw, CellInfo2(top), signal, com, cmp, indent + 2,
+                      flag0, flag1, flag2, flag3, flag4, flag5); // list
+          fprintf(fp, "  );\n");
+        }
+
         if (CellInfo1(top) != NULLCELL) {
           fprintfTab(fp, indent + 1);
           fprintf(fp, "port (\n");
@@ -1589,7 +1834,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case N_COMPACT_ENTITY: /* N_COMPACT_ENTITY info0=name, info1=list(generic),
-                              info1=list(port) */
+                              info2=list(port) */
       if (sw == True) {
         fprintf(fp, "library ieee;\n");
         fprintfTab(fp, indent);
@@ -1602,6 +1847,14 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (sw == True) {
+        if (CellInfo1(top) != NULLCELL) {
+          fprintfTab(fp, indent + 1);
+          fprintf(fp, "generic (\n");
+          fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 2,
+                      flag0, flag1, flag2, flag3, flag4, flag5); // list
+          fprintf(fp, "  );\n");
+        }
+
         if (CellInfo2(top) != NULLCELL) {
           fprintfTab(fp, indent + 1);
           fprintf(fp, "port (\n");
@@ -1609,11 +1862,6 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                       flag0, flag1, flag2, flag3, flag4, flag5); // list
           fprintf(fp, "%c%s", REGION_SEP, REGION_MARK);
           fprintf(fp, "  );\n");
-        }
-
-        if (CellInfo1(top) != NULLCELL) {
-          fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1,
-                      flag0, flag1, flag2, flag3, flag4, flag5); // list
         }
 
         fprintfTab(fp, indent);
@@ -1626,7 +1874,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case T_INPUT: /* T_INPUT info0=width, info1=name */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_IO, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent + 1);
@@ -1635,7 +1883,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // name
       if (sw == True) {
-        if (pre_flag3 == 0) // outside of function def
+        if (pre_flag3 == NULLSTR) // outside of function def
           fprintf(fp, " : in ");
         else
           fprintf(fp, " : ");
@@ -1659,7 +1907,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (sw == True) {
-        if (NextCell(top) != NULLCELL)
+        if ((pre_flag3 == NULLSTR && pre_flag5 == 0) || NextCell(top) != NULLCELL)
           fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
@@ -1671,7 +1919,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case T_OUTPUT: /* T_OUTPUT info0=width, info1=name */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_IO, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent + 1);
@@ -1680,7 +1928,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // name
       if (sw == True) {
-        if (pre_flag3 == 0) // outside of function def
+        if (pre_flag3 == NULLSTR) // outside of function def
           fprintf(fp, " : out ");
         else
           fprintf(fp, " : ");
@@ -1704,14 +1952,14 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (sw == True) {
-        if (NextCell(top) != NULLCELL)
+        if ((pre_flag3 == NULLSTR && pre_flag5 == 0) || NextCell(top) != NULLCELL)
           fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
       }
 
       // write referred output signals
-      if (sw == True && pre_flag3 == 0 && pre_flag5 == 0) {
+      if (sw == True && pre_flag3 == NULLSTR && pre_flag5 == 0) {
         TCELLPNT listptr;
         for (listptr = CellInfo1(top); listptr != NULLCELL;
              listptr = NextCell(listptr)) {
@@ -1752,7 +2000,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case T_INOUT: /* T_INOUT info0=width, info1=name */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_IO, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent + 1);
@@ -1761,7 +2009,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // name
       if (sw == True) {
-        if (pre_flag3 == 0) // outside of function def
+        if (pre_flag3 == NULLSTR) // outside of function def
           fprintf(fp, " : inout ");
         else
           fprintf(fp, " : ");
@@ -1785,7 +2033,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       }
 
       if (sw == True) {
-        if (NextCell(top) != NULLCELL)
+        if ((pre_flag3 == NULLSTR && pre_flag5 == 0) || NextCell(top) != NULLCELL)
           fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
@@ -1798,11 +2046,11 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case T_INTEGER: /* T_INTEGER info0=range, info1=name, info2=array(range),
                        info3=expression */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
 
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintfTab(fp, indent);
         else
           fprintfTab(fp, indent + 1);
@@ -1843,7 +2091,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       else { // (only output signal is defined)
         if (sw == True) {
           fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-          if (pre_flag3 == 0 && pre_flag5 == 0)
+          if (pre_flag3 == NULLSTR && pre_flag5 == 0)
             fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
           fprintfComment(fp, com, CellLine(CellInfo1(top)), indent);
         }
@@ -1853,118 +2101,44 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                   flag2, flag3, flag4, flag5); // next case
       break;
 
-    case T_REG: /* T_REG info0=range, info1=name, info2=array(range) info3=list
-                   */
+    case T_REG:
+    case T_WIRE: /* info0=packed range, info1=name, info2=unpacked ranges */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        int type = -1;
+        int declindent = indent + (pre_flag3 == NULLSTR && pre_flag5 == 0 ? 0 : 1);
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
-        fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
+        fprintfComment(fp, com, CellLine(top) - 1, indent);
+        if (CellInfo2(top) != NULLCELL ||
+            (CellInfo0(top) != NULLCELL && NextCell(CellInfo0(top)) != NULLCELL))
+          type = fprintfArrayType(fp, CellInfo2(top), CellInfo0(top), declindent);
 
-        if (pre_flag3 == 0 && pre_flag5 == 0)
-          fprintfTab(fp, indent);
-        else
-          fprintfTab(fp, indent + 1);
+        fprintfTab(fp, declindent);
         fprintf(fp, "signal ");
-      }
-
-      fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
-                  flag1, flag2, flag3, flag4, flag5); // name
-      if (sw == True) {
+        fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
+                    flag1, flag2, flag3, flag4, flag5); // name
         fprintf(fp, " : ");
-        if (CellInfo2(top) != NULLCELL) {
-          fprintf(fp, "array (");
-          fprintfVHDL(fp, sw, CellInfo2(top), signal, com, cmp, indent, flag0,
-                      flag1, flag2, flag3, flag4, flag5); // range
-          fprintf(fp, ") of ");
+        if (type >= 0)
+          fprintf(fp, "v2v_array_%d_t", type);
+        else if (CellInfo0(top) == NULLCELL)
+          fprintf(fp, "std_logic");
+        else {
+          fprintf(fp, "std_logic_vector(");
+          fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5); // packed range
+          fprintf(fp, ")");
         }
-      }
-
-      if (CellInfo0(top) == NULLCELL)
-        fprintf(fp, "std_logic");
-
-      else {
-        fprintf(fp, "std_logic_vector(");
-        fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // range
-        fprintf(fp, ")");
-      }
-
-      if (CellInfo3(top) != NULLCELL) {
-        fprintf(fp, ";\n");
-        if (pre_flag3 == 0 && pre_flag5 == 0)
-          fprintfTab(fp, indent);
-        else
-          fprintfTab(fp, indent + 1);
-        fprintf(fp, "signal ");
-        fprintfVHDL(fp, sw, CellInfo3(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // list
-        fprintf(fp, " : std_logic");
-      }
-
-      if (sw == True) {
+        if (CellInfo3(top) != NULLCELL) {
+          fprintf(fp, ";\n");
+          fprintfTab(fp, declindent);
+          fprintf(fp, "signal ");
+          fprintfVHDL(fp, sw, CellInfo3(top), signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5); // scalar signals
+          fprintf(fp, " : std_logic");
+        }
         fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
-      }
-
-      else { // (only output signal is defined)
-        if (sw == True) {
-          fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-          if (pre_flag3 == 0 && pre_flag5 == 0)
-            fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
-          fprintfComment(fp, com, CellLine(CellInfo1(top)), indent);
-        }
-      }
-
-      fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
-                  flag2, flag3, flag4, flag5); // next case
-      break;
-
-    case T_WIRE: /* T_WIRE info0=width, info1=name */
-      if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
-          fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
-        fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-
-        if (pre_flag3 == 0 && pre_flag5 == 0)
-          fprintfTab(fp, indent);
-        else
-          fprintfTab(fp, indent + 1);
-        fprintf(fp, "signal ");
-      }
-
-      fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
-                  flag1, flag2, flag3, flag4, flag5); // name
-      if (sw == True) {
-        fprintf(fp, " : ");
-        if (CellInfo2(top) != NULLCELL) {
-          fprintf(fp, "array (");
-          fprintfVHDL(fp, sw, CellInfo2(top), signal, com, cmp, indent, flag0,
-                      flag1, flag2, flag3, flag4, flag5); // range
-          fprintf(fp, ") of ");
-        }
-      }
-
-      if (sw == True && CellInfo0(top) == NULLCELL)
-        fprintf(fp, "std_logic;");
-
-      else {
-        fprintf(fp, "std_logic_vector(");
-        fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // range
-        fprintf(fp, ");");
-      }
-
-      if (sw == True) {
-        if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
-          fprintf(fp, "\n");
-      }
-
-      else { // (only output signal is defined)
-        fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
-          fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
-        fprintfComment(fp, com, CellLine(CellInfo1(top)), indent);
       }
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
@@ -1976,7 +2150,12 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // from
       if (CellInfo1(top) != NULLCELL) {
-        fprintf(fp, " downto ");
+        int left, right;
+        if (EvalExpValue(CellInfo0(top), &left) == True &&
+            EvalExpValue(CellInfo1(top), &right) == True && left < right)
+          fprintf(fp, " to ");
+        else
+          fprintf(fp, " downto ");
         *flag0 = 0; /* expression:arithmetic */
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                     flag1, flag2, flag3, flag4, flag5); // to
@@ -1986,7 +2165,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_PROCEDURAL_TIME_GENERIC: /* T_GENERIC info0=expression, info1=body */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
       }
@@ -1999,12 +2178,12 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (CellInfo1(top) == NULLCELL) {
         fprintf(fp, " ns;");
-        if (fprintfComment(fp, com, CellLine(CellInfo0(top)), indent) == False)
+        if (fprintfComment(fp, com, CellLine(top), indent) == False)
           fprintf(fp, "\n");
       }
 
       if (CellInfo1(top) != NULLCELL) {
-        fprintf(fp, " ns");
+        fprintf(fp, " ns;");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1, flag0,
@@ -2018,7 +2197,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_PROCEDURAL_TIME_EXPRESSION: /* T_AT info0=sensitivity, info1=body */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
       }
@@ -2030,11 +2209,12 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (CellInfo1(top) == NULLCELL) {
         fprintf(fp, ";");
-        if (fprintfComment(fp, com, CellLine(CellInfo0(top)), indent) == False)
+        if (fprintfComment(fp, com, CellLine(top), indent) == False)
           fprintf(fp, "\n");
       }
 
       if (CellInfo1(top) != NULLCELL) {
+        fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1, flag0,
@@ -2046,34 +2226,41 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case T_PARAMETER: /* T_PARAMETER info0=range, info1=parameter */
+    case N_GENERIC_PARAMETER: {
+      TCELLPNT previous_range = range_parameter;
       range_parameter = CellInfo0(top);
 
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // parameter
 
+      range_parameter = previous_range;
+
       if (sw == True) {
-        fprintf(fp, ";");
+        if (CellType(top) == T_PARAMETER || NextCell(top) != NULLCELL)
+          fprintf(fp, ";");
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
       }
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // next case
-      break;
+    } break;
 
+    case N_ASSIGN_GENERIC:
     case N_ASSIGN_PARAMETER: /* N_ASSIGN_PARAMETER, info0=name, info1=expression
                                 */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (CellType(top) == N_ASSIGN_PARAMETER && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
 
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintfTab(fp, indent);
         else
           fprintfTab(fp, indent + 1);
-        fprintf(fp, "constant ");
+        if (CellType(top) == N_ASSIGN_PARAMETER)
+          fprintf(fp, "constant ");
       }
 
       *flag0 = 0; /* expression:arithmetic */
@@ -2119,7 +2306,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case N_ASSIGN_SIGNAL: /* N_ASSIGN_SIGNAL, info0=name, info1=expression */
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0) {
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0) {
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
           fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
           fprintfTab(fp, indent);
@@ -2158,8 +2345,10 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent);
-        fprintf(fp, "%s : %s\n", CellStr(CellInfo1(top)),
+        fprintf(fp, "%s : entity work.%s", CellStr(CellInfo1(top)),
                 CellStr(CellInfo0(top)));
+        if (CellInfo2(top) != NULLCELL || CellInfo3(top) != NULLCELL)
+          fprintf(fp, "\n");
       }
 
       if (CellInfo2(top) != NULLCELL) {
@@ -2171,18 +2360,18 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                     flag1, flag2, flag3, flag4, flag5); // generic map
         if (sw == True) {
           fprintfTab(fp, indent);
-          fprintf(fp, ")");
+          fprintf(fp, CellInfo3(top) == NULLCELL ? ");" : ")");
           if (fprintfComment(fp, com, CellLine(CellInfo2(top)), indent) ==
               False)
             fprintf(fp, "\n");
         }
       }
 
-      if (sw == True) {
-        fprintfTab(fp, indent);
-        fprintf(fp, "port map (\n");
-      }
       if (CellInfo3(top) != NULLCELL) {
+        if (sw == True) {
+          fprintfTab(fp, indent);
+          fprintf(fp, "port map (\n");
+        }
         fprintfVHDL(fp, sw, CellInfo3(top), signal, com, cmp, indent + 1, flag0,
                     flag1, flag2, flag3, flag4, flag5); // map list
         fprintfTab(fp, indent);
@@ -2190,9 +2379,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         if (fprintfComment(fp, com, CellLine(CellInfo3(top)), indent) == False)
           fprintf(fp, "\n");
       }
-      if (CellInfo3(top) == NULLCELL) {
-        fprintf(fp, ");\n");
-      }
+      if (CellInfo2(top) == NULLCELL && CellInfo3(top) == NULLCELL && sw == True)
+        fprintf(fp, ";\n");
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // next case
@@ -2239,7 +2427,9 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case N_EXPRESSION_DOT_LIST: /* N_EXPRESSION_DOT_LIST info0=expression */
-      *flag0 = 0;               /* expression:arithmetic */
+      if (sw == True && pre_flag0 != 0)
+        fprintf(fp, "(");
+      *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent + 1, flag0,
                   flag1, flag2, flag3, flag4, flag5); // expression
       if (sw == True && NextCell(top) != NULLCELL)
@@ -2247,6 +2437,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // next case
+      if (sw == True && pre_flag0 != 0)
+        fprintf(fp, " = '1')");
       break;
 
     case N_DELAY_TASKCALL: /* N_DELAY_TASKCALL info0=expression,
@@ -2268,7 +2460,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintf(fp, ";");
-        if (fprintfComment(fp, com, CellLine(CellInfo0(top)), indent) == False)
+        if (fprintfComment(fp, com, CellLine(top), indent) == False)
           fprintf(fp, "\n");
       }
 
@@ -2316,8 +2508,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         }
       }
 
-      else {
-        fprintf(fp, "open,\n");
+      else if (sw == True) {
+        fprintf(fp, NextCell(top) != NULLCELL ? "open,\n" : "open\n");
       }
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
@@ -2327,7 +2519,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_TASK_CALL: /* N_TASK_CALL info0=list */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
         fprintf(fp, "%s(", CellStr(top));
@@ -2353,7 +2545,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                       info1=expression */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
       }
@@ -2398,7 +2590,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                            info3=expression */
       // signal
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_DEF, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent);
@@ -2433,7 +2625,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       // assign
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1, flag0,
@@ -2477,7 +2669,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                                     info3=else, info4=else */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
       }
 
@@ -2526,7 +2718,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_IFDEF_PORT:   /* T_IFDEF info0=name, info1=body, info2=else */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
       }
 
@@ -2564,10 +2756,15 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintf(fp, ")");
       break;
 
+    case T_GENVAR:
+      fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
+                  flag2, flag3, flag4, flag5); // declared by the generate loop
+      break;
+
     case T_GENERATE: /* T_GENERATE info0=body */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
 
         fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
@@ -2582,7 +2779,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
         fprintf(fp, "forking_%d : process\n", SysidJ++);
@@ -2604,15 +2801,17 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case N_INITIAL:              /* N_INITIAL info0=body */
+    case N_ALWAYS_IMPLICIT:      /* N_ALWAYS_IMPLICIT info0=body */
     case N_ALWAYS_UNCONDITIONAL: /* N_ALWAYS_UNCONDITIONAL info0=body */
       *flag2 = 1;                // (inside of initial sentence)
 
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0) {
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0) {
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
           fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
           fprintfTab(fp, indent);
-          fprintf(fp, "processing_%d : process\n", SysidP++);
+          fprintf(fp, "processing_%d : process%s\n", SysidP++,
+                  CellType(top) == N_ALWAYS_IMPLICIT ? " (all)" : "");
           fprintfTab(fp, indent);
           fprintf(fp, "begin\n");
         }
@@ -2623,6 +2822,10 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfComment(fp, com, CellLine(CellInfo0(top)) - 1, indent); // print remaining comments
+        if (CellType(top) == N_INITIAL) {
+          fprintfTab(fp, indent + 1);
+          fprintf(fp, "wait;\n");
+        }
         fprintfTab(fp, indent);
         fprintf(fp, "end process;\n");
       }
@@ -2639,9 +2842,10 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                                          info0=sensitivity, info1=body,
                                          info2=sensitivity(reset) */
       *flag2 = 1;                     // (inside of always sentence)
+      *flag0 = 0;                     // sensitivity lists contain signal names
 
       if (sw == True) {
-        if (pre_flag3 == 0 && pre_flag5 == 0) {
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0) {
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
           fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
           fprintfTab(fp, indent);
@@ -2694,10 +2898,12 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
           fprintfTab(fp, indent + 1);
           fprintf(fp, "end if;\n");
         }
-      } else {                        /* N_ALWAYS_SYNCRONE_SEQUENCE */
-        *flag1 = (int)CellInfo0(top); // clock
+      } else {       /* N_ALWAYS_ASYNCRONE_SEQUENCE */
+        TCELLPNT clock = *flag1;
+        *flag1 = CellInfo0(top); // clock
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1, flag0,
                     flag1, flag2, flag3, flag4, flag5); // body
+        *flag1 = clock;
       }
 
       if (sw == True) {
@@ -2845,7 +3051,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case N_NET_ASSIGN:      /* N_NET_ASSIGN info0=signal, info1=expression */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
       }
@@ -2857,7 +3063,15 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag4 = pre_flag4;
 
       if (CellInfo1(top) != NULLCELL) {
-        fprintf(fp, " <= ");
+        TCELLPNT target = CellInfo0(top);
+        if (CellType(target) == N_EXPRESSION_DOT_LIST && NextCell(target) == NULLCELL)
+          target = CellInfo0(target);
+        if (CellType(top) == N_VARIABLE_ASSIGN && pre_flag3 != NULLSTR &&
+            target != NULLCELL && CellStr(target) != NULLSTR &&
+            !strcmp(CellStr(target), pre_flag3))
+          fprintf(fp, " := ");
+        else
+          fprintf(fp, " <= ");
         *flag0 = 0; /* expression:arithmetic */
         *flag4 = 1; /* change referred output name */
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
@@ -2888,7 +3102,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                                      info1=expression, info2=expression */
       if (sw == True) {
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
-        if (pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfTab(fp, indent);
       }
@@ -2921,13 +3135,26 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case T_ELSIF:       /* T_ELSIF info0=condition, info1=then, info2=else */
     case N_ASYNCRST_IF: /* N_ASYNCRST_IF info0=condition, info1=then, info2=else
                            */
+    {
+      Boolean generate = (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
+                         ? True : False;
       if (sw == True) {
+        if (generate == True)
+          fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         fprintfTab(fp, indent);
-        if (CellType(top) != T_ELSIF)
-          fprintf(fp, "if ");
-        else
+        if (CellType(top) == T_ELSIF)
           fprintf(fp, "elsif ");
+        else {
+          if (generate == True) {
+            TCELLPNT label = CellInfo5(CellInfo1(top));
+            if (label != NULLCELL)
+              fprintf(fp, "%s : ", CellStr(label));
+            else
+              fprintf(fp, "generating_%d : ", SysidG++);
+          }
+          fprintf(fp, "if ");
+        }
       }
 
       *flag0 = 1; /* expression:logic */
@@ -2937,7 +3164,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag4 = pre_flag4;
 
       if (sw == True) {
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (generate == True)
           fprintf(fp, " generate");
         else
           fprintf(fp, " then");
@@ -2953,16 +3180,17 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         if (CellType(top) == N_ASYNCRST_IF) {
           if (sw == True) {
             fprintfTab(fp, indent);
-            if (CellType((TCELLPNT)(*flag1)) == T_POSEDGE) {
+            *flag0 = 0; /* a clock edge takes a signal, not a condition */
+            if (CellType(*flag1) == T_POSEDGE) {
               fprintf(fp, "elsif (rising_edge(");
-              fprintfVHDL(fp, sw, CellInfo0((TCELLPNT)(*flag1)), signal, com,
+              fprintfVHDL(fp, sw, CellInfo0(*flag1), signal, com,
                           cmp, indent, flag0, flag1, flag2, flag3, flag4,
                           flag5); // sensitivity
               fprintf(fp, ")) then\n");
             }
-            if (CellType((TCELLPNT)(*flag1)) == T_NEGEDGE) {
+            if (CellType(*flag1) == T_NEGEDGE) {
               fprintf(fp, "elsif (falling_edge(");
-              fprintfVHDL(fp, sw, CellInfo0((TCELLPNT)(*flag1)), signal, com,
+              fprintfVHDL(fp, sw, CellInfo0(*flag1), signal, com,
                           cmp, indent, flag0, flag1, flag2, flag3, flag4,
                           flag5); // sensitivity
               fprintf(fp, ")) then\n");
@@ -2972,7 +3200,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                       flag0, flag1, flag2, flag3, flag4, flag5); // else
           if (sw == True) {
             fprintfTab(fp, indent);
-            if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+            if (generate == True)
               fprintf(fp, "end generate;");
             else
               fprintf(fp, "end if;");
@@ -2983,7 +3211,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         } else if (CellType(CellInfo2(top)) != T_ELSIF) {
           if (sw == True) {
             fprintfTab(fp, indent);
-            if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+            if (generate == True)
               fprintf(fp, "else generate");
             else
               fprintf(fp, "else");
@@ -3004,7 +3232,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
           fprintfComment(fp, com, CellLine(CellInfo2(top)), indent); // print remaining comments
         if (CellType(top) == T_IF) {
           fprintfTab(fp, indent);
-          if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+          if (generate == True)
             fprintf(fp, "end generate;\n");
           else
             fprintf(fp, "end if;\n");
@@ -3013,7 +3241,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // next case
-      break;
+    } break;
 
     case T_CASE: /* T_CASE info0=expression, info1=item  */
       if (sw == True) {
@@ -3029,7 +3257,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag4 = pre_flag4;
 
       if (sw == True) {
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, ") generate");
         else
           fprintf(fp, ") is");
@@ -3037,7 +3265,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
           fprintf(fp, "\n");
       }
 
-      if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+      if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
         fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent + 1, flag0,
                     flag1, flag2, flag3, flag4, flag5); // item
       else
@@ -3046,10 +3274,22 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfTab(fp, indent);
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "end generate;");
-        else
+        else {
+          TCELLPNT choice;
+          for (choice = CellInfo1(top); choice != NULLCELL;
+               choice = NextCell(choice)) {
+            if (CellType(choice) == N_CASE &&
+                CellType(CellInfo0(choice)) == T_DEFAULT)
+              break;
+          }
+          if (choice == NULLCELL) {
+            fprintf(fp, "when others => null;\n");
+            fprintfTab(fp, indent);
+          }
           fprintf(fp, "end case;");
+        }
         if (fprintfComment(fp, com, CellLine(CellInfo1(top)), indent) == False)
           fprintf(fp, "\n");
       }
@@ -3065,8 +3305,18 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintf(fp, "when ");
       }
       *flag0 = 0; /* expression:arithmetic */
-      fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
-                  flag1, flag2, flag3, flag4, flag5); // condition
+      if (CellType(CellInfo0(top)) == T_DEFAULT) {
+        if (sw == True)
+          fprintf(fp, "others");
+      } else {
+        TCELLPNT ptr;
+        for (ptr = CellInfo0(top); ptr != NULLCELL; ptr = NextCell(ptr)) {
+          if (sw == True && ptr != CellInfo0(top))
+            fprintf(fp, " | ");
+          fprintfVHDL(fp, sw, CellInfo0(ptr), signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5); // choice
+        }
+      }
       if (sw == True) {
         fprintf(fp, " =>\n");
         fprintfComment(fp, com, CellLine(CellInfo0(top)), indent); // print remaining comments
@@ -3097,11 +3347,23 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
     case T_FOR: /* T_FOR info0=initialization, info1=condition,
                    info2=actualization, info3=body */
+    {
+      Boolean generate = (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
+                         ? True : False;
       if (sw == True) {
+        if (generate == True)
+          fprintf(fp, "%c%s", REGION_BODY, REGION_MARK);
         fprintfComment(fp, com, CellLine(top) - 1, indent); // print remaining comments
         *flag0 = 0;             /* expression:arithmetic */
         *flag4 = 1;             /* change referred output name */
         fprintfTab(fp, indent);
+        if (generate == True) {
+          TCELLPNT label = CellInfo5(CellInfo3(top));
+          if (label != NULLCELL)
+            fprintf(fp, "%s : ", CellStr(label));
+          else
+            fprintf(fp, "generating_%d : ", SysidG++);
+        }
         fprintf(fp, "for ");
         fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                     flag1, flag2, flag3, flag4, flag5); // initialization
@@ -3122,7 +3384,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                     flag1, flag2, flag3, flag4, flag5); // condition
 
       if (sw == True) {
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (generate == True)
           fprintf(fp, " generate");
         else
           fprintf(fp, " loop");
@@ -3139,7 +3401,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfTab(fp, indent);
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (generate == True)
           fprintf(fp, "end generate;");
         else
           fprintf(fp, "end loop;");
@@ -3149,7 +3411,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       fprintfVHDL(fp, sw, NextCell(top), signal, com, cmp, indent, flag0, flag1,
                   flag2, flag3, flag4, flag5); // next case
-      break;
+    } break;
 
     case N_FOR_INITIALIZATION: /* N_FOR_INITIALIZATION, info0=name,
                                   info1=expression */
@@ -3227,7 +3489,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                   flag1, flag2, flag3, flag4, flag5); // condition
 
       if (sw == True) {
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, " generate");
         else
           fprintf(fp, " loop");
@@ -3240,7 +3502,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfTab(fp, indent);
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "end generate;");
         else
           fprintf(fp, "end loop;");
@@ -3259,7 +3521,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         fprintf(fp, "while (");
       }
 
-      *flag0 = 0; /* expression:logic */
+      *flag0 = 1; /* expression:logic */
       *flag4 = 1; /* change referred output name */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // condition
@@ -3267,7 +3529,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       fprintf(fp, ")");
 
       if (sw == True) {
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, " generate");
         else
           fprintf(fp, " loop");
@@ -3280,7 +3542,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
       if (sw == True) {
         fprintfTab(fp, indent);
-        if (pre_flag2 == 0 && pre_flag3 == 0 && pre_flag5 == 0)
+        if (pre_flag2 == 0 && pre_flag3 == NULLSTR && pre_flag5 == 0)
           fprintf(fp, "end generate;");
         else
           fprintf(fp, "end loop;");
@@ -3301,6 +3563,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     // expression
     //////////////////////////////////////////////////////////////////////
     case T_LOGIC_OR: /* T_LOGIC_OR */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3309,9 +3573,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LOGIC_AND: /* T_LOGIC_AND */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3320,9 +3588,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_OR: /* T_OR */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3331,6 +3603,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_NOR: /* T_NOR */
@@ -3345,6 +3619,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case T_AND: /* T_AND */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3353,6 +3629,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_NAND: /* T_NAND */
@@ -3367,6 +3645,8 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case T_XOR: /* T_XOR */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3375,9 +3655,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_XNOR: /* T_XNOR */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3386,9 +3670,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = pre_flag0;
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LOGIC_EQ: /* T_LOGIC_EQ */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0;    /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3397,9 +3685,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LOGIC_NEQ: /* T_LOGIC_NEQ */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0;     /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3408,9 +3700,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_GE:    /* T_GE */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3419,9 +3715,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LE:    /* T_LE */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3430,9 +3730,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_GT:    /* T_GT */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3441,9 +3745,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LS:    /* T_LS */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3452,9 +3760,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_RSHIFT: /* T_RSHIFT */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0;  /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3463,9 +3775,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_LSHIFT: /* T_LSHIFT */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0;  /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3474,9 +3790,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_PLUS:  /* T_PLUS */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3485,9 +3805,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_MINUS: /* T_MINUS */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3496,9 +3820,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_MULT:  /* T_MULT */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3507,9 +3835,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_DIV:   /* T_DIV */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3518,9 +3850,13 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_EXP:   /* T_EXP */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
@@ -3529,17 +3865,34 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_MOD:   /* T_MOD */
+      if (sw == True)
+        fprintf(fp, "(");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write L
       if (sw == True)
-        fprintf(fp, " mod ");
+        fprintf(fp, " rem ");
       *flag0 = 0; /* expression:arithmetic */
       fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
                   flag1, flag2, flag3, flag4, flag5); // write R
+      if (sw == True)
+        fprintf(fp, ")");
+      break;
+
+    case N_UPLUS:
+    case N_UMINUS:
+      *flag0 = 0; /* expression:arithmetic */
+      if (sw == True)
+        fprintf(fp, CellType(top) == N_UMINUS ? "(-" : "(+");
+      fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
+                  flag1, flag2, flag3, flag4, flag5);
+      if (sw == True)
+        fprintf(fp, ")");
       break;
 
     case T_NOT: /* T_NOT */
@@ -3622,81 +3975,26 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       if (sw == True) {
         if (pre_flag0 != 0)
           fprintf(fp, "(");
-        fprintf(fp, "%s", CellStr(top));
+        const char *ptr;
+        for (ptr = CellStr(top); *ptr != '\0'; ptr++) {
+          if (*ptr != '_')
+            fputc(*ptr, fp);
+        }
         if (pre_flag0 != 0)
-          fprintf(fp, " = '1')");
+          fprintf(fp, " /= 0)");
       }
       break;
 
-    case T_BINDIGIT:       /* T_BINDIGIT */
-    case T_WIDTH_BINDIGIT: /* T_WIDTH_BINDIGIT */
-      if (sw == True) {
-        char *ptr;
-        for (ptr = CellStr(top); *ptr != 'b' && *ptr != 'B'; ptr++)
-          ;
-        ptr++;
-        if (pre_flag0 != 0)
-          fprintf(fp, "(");
-        if (strlen(ptr) == 1)
-          fprintf(fp, "'%s'", ptr);
-        else
-          fprintf(fp, "\"%s\"", ptr);
-        if (pre_flag0 != 0)
-          fprintf(fp, " = '1')");
-      }
-      break;
-
-    case T_OCTDIGIT:       /* T_OCTDIGIT */
-    case T_WIDTH_OCTDIGIT: /* T_WIDTH_OCTDIGIT */
-      if (sw == True) {
-        char *ptr;
-        for (ptr = CellStr(top); *ptr != 'o' && *ptr != 'O'; ptr++)
-          ;
-        ptr++;
-        if (pre_flag0 != 0)
-          fprintf(fp, "(");
-        fprintf(fp, "O\"%s\"", ptr);
-        if (pre_flag0 != 0)
-          fprintf(fp, " = '1')");
-      }
-      break;
-
-    case T_DECDIGIT:       /* T_DECDIGIT */
-    case T_WIDTH_DECDIGIT: /* T_WIDTH_DECDIGIT */
-      if (sw == True) {
-        char *cpystr, *width, *digit;
-        cpystr = (char *)malloc(strlen(CellStr(top)) + 1);
-        strcpy(cpystr, CellStr(top));
-
-        for (digit = CellStr(top), width = cpystr;
-             *digit != 'd' && *digit != 'D'; digit++, width++)
-          ;
-        digit++;           // digit points top of number
-        *(--width) = '\0'; // *(--width) was '''
-
-        if (pre_flag0 != 0)
-          fprintf(fp, "(");
-        fprintf(fp, "CONV_STD_LOGIC_VECTOR(%s,%s)", digit, cpystr);
-        if (pre_flag0 != 0)
-          fprintf(fp, " = '1')");
-
-        free(cpystr);
-      }
-      break;
-
-    case T_HEXDIGIT:       /* T_HEXDIGIT */
-    case T_WIDTH_HEXDIGIT: /* T_WIDTH_HEXDIGIT */
-      if (sw == True) {
-        char *ptr;
-        for (ptr = CellStr(top); *ptr != 'h' && *ptr != 'H'; ptr++)
-          ;
-        ptr++;
-        if (pre_flag0 != 0)
-          fprintf(fp, "(");
-        fprintf(fp, "X\"%s\"", ptr);
-        if (pre_flag0 != 0)
-          fprintf(fp, " = '1')");
-      }
+    case T_BINDIGIT:
+    case T_WIDTH_BINDIGIT:
+    case T_OCTDIGIT:
+    case T_WIDTH_OCTDIGIT:
+    case T_DECDIGIT:
+    case T_WIDTH_DECDIGIT:
+    case T_HEXDIGIT:
+    case T_WIDTH_HEXDIGIT:
+      if (sw == True)
+        fprintfLiteral(fp, top, pre_flag0);
       break;
 
     case T_PARAMETER_BINDIGIT: /* T_PARAMETER_BINDIGIT */
@@ -3728,31 +4026,51 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
       break;
 
     case N_COPY_SIGNAL: /* N_COPY_SIGNAL info0=copy times, info1=expression */
-    {
-      int times, i;
-      if (EvalExpValue(CellInfo0(top), &times) == True && times > 0 &&
-          times < 4) {
-        if (sw == True)
+      if (sw == True) {
+        int count;
+        TCELLPNT value = CellInfo1(top);
+
+        if (pre_flag0 != 0)
+          fprintf(fp, "((or ");
+        *flag0 = 0; /* expression:arithmetic */
+        if (isScalarReplication(value) == True) {
           fprintf(fp, "(");
-        for (i = 1; i <= times; i++) {
-          *flag0 = 0; /* expression:arithmetic */
-          fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
-                      flag1, flag2, flag3, flag4, flag5); // expression
-          if (i < times && sw == True)
-            fprintf(fp, " & ");
+          if (EvalExpValue(CellInfo0(top), &count) == True && count >= 0)
+            fprintf(fp, "%d", count - 1);
+          else {
+            fprintf(fp, "(");
+            fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
+                        flag1, flag2, flag3, flag4, flag5); // times
+            fprintf(fp, ")-1");
+          }
+          fprintf(fp, " downto 0 => ");
+          fprintfVHDL(fp, sw, value, signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5);
+        } else if (useReplicationHelper(top) == False) {
+          EvalExpValue(CellInfo0(top), &count);
+          fprintf(fp, "(");
+          for (; count > 0; count--) {
+            fprintfVHDL(fp, sw, value, signal, com, cmp, indent, flag0,
+                        flag1, flag2, flag3, flag4, flag5);
+            if (count > 1)
+              fprintf(fp, " & ");
+          }
+        } else {
+          fprintf(fp, "\\v2v.replicate\\(");
+          if (EvalExpValue(CellInfo0(top), &count) == True)
+            fprintf(fp, "%d", count);
+          else
+            fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
+                        flag1, flag2, flag3, flag4, flag5); // times
+          fprintf(fp, ", ");
+          fprintfVHDL(fp, sw, value, signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5);
         }
-        if (sw == True)
-          fprintf(fp, ")");
-      } else {
-        fprintf(fp, "concatenate(");
-        fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // times
-        fprintf(fp, ", ");
-        fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // expression
         fprintf(fp, ")");
+        if (pre_flag0 != 0)
+          fprintf(fp, ") = '1')");
       }
-    } break;
+      break;
 
     case N_SIGNAL_WIDTH: /* N_SIGNAL_WIDTH info0=width */
       if (sw == True) {
@@ -3762,22 +4080,22 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
         if (*flag4 == 1 && sigptr != NULLSIG && SigRefer(sigptr) == True)
           fprintf(fp, "%s%s", CellStr(top), REFOUTSIG_SUFFIX);
         else
-          fprintfSigName(fp, CellStr(top), (char *)pre_flag3);
+          fprintfSigName(fp, CellStr(top), pre_flag3);
       }
 
       if (sw == True) {
+        TCELLPNT range;
         *flag0 = 0; /* expression:arithmetic */
-        fprintf(fp, "(");
-        fprintfVHDL(fp, sw, CellInfo0(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // range
-        fprintf(fp, ")");
-      }
-
-      if (CellInfo1(top) != NULLCELL) {
-        fprintf(fp, "(");
-        fprintfVHDL(fp, sw, CellInfo1(top), signal, com, cmp, indent, flag0,
-                    flag1, flag2, flag3, flag4, flag5); // range
-        fprintf(fp, ")");
+        for (range = CellInfo0(top); range != NULLCELL; range = NextCell(range)) {
+          Boolean convert = CellInfo1(range) == NULLCELL &&
+                            (isVectorAddress(CellInfo0(range), ModulePorts) == True ||
+                             isVectorAddress(CellInfo0(range), ModuleBody) == True)
+                            ? True : False;
+          fprintf(fp, convert == True ? "(to_integer(unsigned(" : "(");
+          fprintfVHDL(fp, sw, range, signal, com, cmp, indent, flag0,
+                      flag1, flag2, flag3, flag4, flag5);
+          fprintf(fp, convert == True ? ")))" : ")");
+        }
       }
       if (sw == True) {
         if (pre_flag0 != 0)
@@ -3789,6 +4107,25 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     case T_SENTENCE:
     case N_SIGNAL: /* N_SIGNAL */
       if (sw == True) {
+        TCELLPNT owner = NULLCELL;
+        TCELLPNT value = CellType(top) == N_SIGNAL
+                         ? packageMember(CellStr(top), &owner) : NULLCELL;
+        if (value != NULLCELL) {
+          TCELLPNT saved = PackageOwner;
+          if (PackageDepth >= 128) {
+            fprintfError("Circular or excessively nested package constant.", CellLine(top));
+            break;
+          }
+          PackageOwner = owner;
+          PackageDepth++;
+          fprintf(fp, "(");
+          fprintfVHDL(fp, sw, value, NULLSIG, com, cmp, indent, flag0, flag1,
+                      flag2, flag3, flag4, flag5);
+          fprintf(fp, ")");
+          PackageDepth--;
+          PackageOwner = saved;
+          break;
+        }
         if (pre_flag0 != 0)
           fprintf(fp, "(");
 
@@ -3797,7 +4134,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
           if (*flag4 == 1 && sigptr != NULLSIG && SigRefer(sigptr) == True)
             fprintf(fp, "%s%s", CellStr(top), REFOUTSIG_SUFFIX);
           else
-            fprintfSigName(fp, CellStr(top), (char *)pre_flag3);
+            fprintfSigName(fp, CellStr(top), pre_flag3);
         }
 
         if (pre_flag0 != 0)
@@ -3844,7 +4181,7 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
                 CellType(top));
     }
 
-    fflush(fp);
+    *flag0 = pre_flag0;
   }
 
   //////////////////////////////////////////////////////////////////////
@@ -3856,12 +4193,12 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
   LINELIST *MakeNewLineList(void) {
     register LINELIST *retval;
     retval = (LINELIST *)malloc(sizeof(LINELIST));
-    if (retval != (LINELIST *)NULL) {
-      NextLine(retval) = (LINELIST *)NULL;
-      LineStr(retval) = NULLSTR;
-    } else {
+    if (retval == (LINELIST *)NULL) {
       fprintf(stderr, "INTERNAL ERROR: malloc failure in MakeNewLineList()\n");
+      exit(EXIT_FAILURE);
     }
+    NextLine(retval) = (LINELIST *)NULL;
+    LineStr(retval) = NULLSTR;
     return (retval);
   }
 
@@ -3882,21 +4219,20 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
 
   // append new line to line list
   // parameter:
-  // top:  top of line list
+  // ptr:  last cell of line list
   // line: line string
   // typ:  line region code
-  void RegisterLine(LINELIST * top, char *line, char typ) {
-    register LINELIST *ptr;
-    if (top == (LINELIST *)NULL)
-      return;
-    for (ptr = top; NextLine(ptr) != (LINELIST *)NULL; ptr = NextLine(ptr))
-      ;
-
+  static LINELIST *RegisterLine(LINELIST * ptr, char *line, char typ) {
     LineStr(ptr) = (char *)malloc(strlen(line) + 1);
+    if (LineStr(ptr) == NULLSTR) {
+      fprintf(stderr, "INTERNAL ERROR: malloc failure in RegisterLine()\n");
+      exit(EXIT_FAILURE);
+    }
     strcpy(LineStr(ptr), line);
     LineType(ptr) = typ;
     LinePrn(ptr) = False;
     NextLine(ptr) = MakeNewLineList();
+    return (NextLine(ptr));
   }
 
   // erase the last semicolon in the given string
@@ -3990,142 +4326,314 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     return (retval);
   }
 
+  // Copy the ordered VHDL, retaining at most one consecutive blank line.
+  static Boolean copyVHDL(FILE *src, FILE *dest, char **linebuf, size_t *linecap) {
+    Boolean previous_blank = False;
+    ssize_t length;
+
+    while ((length = getline(linebuf, linecap, src)) != -1) {
+      const unsigned char *ptr = (const unsigned char *)*linebuf;
+      const unsigned char *end = ptr + length;
+      Boolean blank;
+
+      while (ptr != end && isspace(*ptr))
+        ptr++;
+      blank = (ptr == end) ? True : False;
+
+      if (blank == False || previous_blank == False) {
+        if (fwrite(*linebuf, 1, length, dest) != (size_t)length)
+          return (False);
+      }
+      previous_blank = blank;
+    }
+
+    return (feof(src) && !ferror(src) ? True : False);
+  }
+
+  // Let Icarus resolve macros and includes for the chosen configuration.
+  static FILE *preprocessVerilog(const char *filename, int count, char *options[]) {
+    FILE *stream = tmpfile();
+    char *args[count + 9];
+    char *localname = NULLSTR;
+    pid_t child, waited;
+    int status, i;
+
+    if (stream == (FILE *)NULL)
+      return (NULL);
+    if (*filename == '-') {
+      localname = (char *)malloc(strlen(filename) + 3);
+      if (localname == NULLSTR) {
+        fclose(stream);
+        return (NULL);
+      }
+      sprintf(localname, "./%s", filename);
+    }
+
+    args[0] = "iverilog";
+    args[1] = "-E";
+    args[2] = "-g2012";
+    args[3] = "-grelative-include";
+    args[4] = "-o";
+    args[5] = "-";
+    for (i = 0; i < count; i++)
+      args[6 + i] = options[i];
+    args[6 + count] = localname == NULLSTR ? (char *)filename : localname;
+    args[7 + count] = NULLSTR;
+
+    child = fork();
+    if (child == 0) {
+      if (dup2(fileno(stream), STDOUT_FILENO) == -1)
+        _exit(126);
+      execvp(args[0], args);
+      _exit(127);
+    }
+    free(localname);
+    if (child < 0) {
+      fclose(stream);
+      return (NULL);
+    }
+
+    do {
+      waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        fseek(stream, 0, SEEK_SET) != 0) {
+      fclose(stream);
+      return (NULL);
+    }
+    return (stream);
+  }
+
   //////////////////////////////////////////////////////////////////////
   // Main
   //////////////////////////////////////////////////////////////////////
 
   int main(int argc, char *argv[]) {
-    FILE *fptmp, *fpout;
-    char *outfname, *ptr;
-    int argctr;
-    int flag0, flag1, flag2, flag3, flag4, flag5; // (for fprintfVHDL)
+    int status = EXIT_SUCCESS;
+    int argctr, first = 1, option_count = 0;
+    Boolean preprocess = False;
 
     fprintf(stderr, "%s\n", TITLE);
 
-    if (argc < 2) {
-      fprintf(stderr, "usage: verilog2vhdl inputfile1 inputfile2 ...\n");
+    if (argc > 1 && !strcmp(argv[1], "--preprocess")) {
+      preprocess = True;
+      first++;
+      while (first < argc &&
+             (!strncmp(argv[first], "-I", 2) || !strncmp(argv[first], "-D", 2))) {
+        if (argv[first][2] == '\0') {
+          if (first + 1 == argc) {
+            first = argc;
+            break;
+          }
+          first++;
+        }
+        first++;
+      }
+      option_count = first - 2;
+    }
+    if (first < argc && !strcmp(argv[first], "--"))
+      first++;
+    if (first >= argc) {
+      fprintf(stderr, "usage: verilog2vhdl [--preprocess [-Idir] [-Dname=value]] inputfile ...\n");
       #ifdef WINDOWS
       getchar();
       #endif
-      exit(1);
+      return (EXIT_FAILURE);
     }
 
-    for (argctr = 1; argctr < argc; argctr++) { // for each input files
-                                                // open files
+    for (argctr = first; argctr < argc; argctr++) {
+      FILE *fptmp = (FILE *)NULL, *fpout;
+      LINELIST *lastline;
+      char *outfname, *basename, *extension;
+      char *linebuf = NULLSTR;
+      size_t linecap = 0;
+      char linetype = REGION_HEAD;
+      struct stat input, output;
+      int flag0 = 0, flag2 = 0, flag4 = 0, flag5 = 0;
+      TCELLPNT flag1 = NULLCELL;
+      char *flag3 = NULLSTR;
+
       if ((yyin = fopen(argv[argctr], "rt")) == (FILE *)NULL) {
         fprintf(stderr, "Can not open input file %s\n", argv[argctr]);
+        status = EXIT_FAILURE;
         continue;
       }
 
-      // (PASS1 temporarly file)
-      if ((fptmp = fopen(PASS1_FNAME, "wt")) == (FILE *)NULL) {
-        fprintf(stderr, "Can not create temporary file %s\n", PASS1_FNAME);
-        continue;
+      outfname = (char *)malloc(strlen(argv[argctr]) + sizeof(".vhd"));
+      if (outfname == NULLSTR) {
+        fprintf(stderr, "Can not allocate output file name\n");
+        fclose(yyin);
+        return (EXIT_FAILURE);
       }
-
-      // (make output file name)
-      outfname = (char *)malloc(strlen(argv[argctr]) + 100);
       strcpy(outfname, argv[argctr]);
-      for (ptr = outfname + strlen(outfname) - 1; ptr != outfname; ptr--) {
-        if (*ptr == '\\')
-          break;
-        if (*ptr == '.') {
-          *ptr = '\0';
-          break;
-        }
-      }
+      basename = strrchr(outfname, '/');
+      basename = basename == NULLSTR ? outfname : basename + 1;
+      #ifdef WINDOWS
+      extension = strrchr(basename, '\\');
+      if (extension != NULLSTR)
+        basename = extension + 1;
+      #endif
+      extension = strrchr(basename, '.');
+      if (extension != NULLSTR && extension != basename)
+        *extension = '\0';
       strcat(outfname, ".vhd");
 
-      if (!strcmp(outfname,
-                  argv[argctr])) { // check input file == output file or not
-        fprintf(stderr, "Can not overwrite input file %s by output file\n",
-                outfname);
+      if (fstat(fileno(yyin), &input) != 0) {
+        fprintf(stderr, "Can not inspect input file %s\n", argv[argctr]);
+        status = EXIT_FAILURE;
+        fclose(yyin);
+        free(outfname);
         continue;
       }
-      if ((fpout = fopen(outfname, "wt")) == (FILE *)NULL) {
-        fprintf(stderr, "Can not create output file %s\n", outfname);
-        continue;
+
+      if (preprocess == True) {
+        FILE *processed = preprocessVerilog(argv[argctr], option_count, argv + 2);
+        fclose(yyin);
+        if (processed == (FILE *)NULL) {
+          fprintf(stderr, "Can not preprocess %s with iverilog\n", argv[argctr]);
+          status = EXIT_FAILURE;
+          free(outfname);
+          continue;
+        }
+        yyin = processed;
       }
 
       // init data structure
       ParseTreeTop = NULLCELL;
       ParseError = False;
+      range_parameter = NULLCELL;
 
       SigListTop = MakeNewSigList();
       ComponentListTop = MakeNewComponentList();
       CommentListTop = MakeNewCommentList();
       LineListTop = MakeNewLineList();
+      lastline = LineListTop;
 
       fprintf(stderr, "\nInput file: %s\n", argv[argctr]);
 
       yylexlinenum = 1;
-      yyout = fopen(TMPFNAME, "wt");
-
-      // main
-      yyrestart(yyin); // init flex
-      yyparse();       // parse
-
-      fclose(yyin);
-      fclose(yyout);
-      remove(TMPFNAME);
-
-      if (ParseError == False) {
-        char linetype;
-
-        SysidC = 0;
-        SysidJ = 0;
-        SysidG = 0;
-        SysidP = 0;
-
-        // PASS1: generate code
-        fprintfVHDL(fptmp, True, ParseTreeTop, NULLSIG, CommentListTop, NULLCMP,
-                    0, &flag0, &flag1, &flag2, &flag3, &flag4, &flag5);
-        fclose(fptmp);
-
-        // PASS2: sort lines
-        // read PASS1 output
-        if ((fptmp = fopen(PASS1_FNAME, "rt")) == (FILE *)NULL) {
-          fprintf(stderr, "Can not open temporary file %s\n", PASS1_FNAME);
-          remove(PASS1_FNAME);
-          fclose(fpout);
-          remove(outfname);
-          continue;
-        }
-        for (linetype = REGION_HEAD; !feof(fptmp);) {
-          char linebuf[1024 * 64]; // (line buf: 64KB)
-          fgets((char *)linebuf, 1024 * 64 - 1, fptmp);
-          if (!strcmp(linebuf + 1, REGION_MARK)) {
-            linetype = linebuf[0];
-            continue;
-          }
-          if (!feof(fptmp))
-            RegisterLine(LineListTop, linebuf, linetype);
-        }
-        fclose(fptmp);
-        remove(PASS1_FNAME);	// erase PASS1 output
-
-        // write PASS2 output
-        fprintf(fpout, "-- Converted from %s\n", argv[argctr]);
-        fprintf(fpout, "-- by %s\n", TITLE);
-
-        for (;;) {
-          if (fprintfLine(fpout, LineListTop, REGION_HEAD) == False) // HEADER
-            break;
-          fprintfLine(fpout, LineListTop, REGION_IO);  // I/O declaration
-          fprintfLine(fpout, LineListTop, REGION_SEP); // separators
-          fprintfLine(fpout, LineListTop, REGION_DEF); // definitions
-          fprintf(fpout, "begin\n");
-          fprintfLine(fpout, LineListTop, REGION_BODY); // body
-        }
-
-        fclose(fpout);
-      } else { // parse error
-        fclose(fptmp);
-        fclose(fpout);
-        remove(outfname);
+      yyrestart(yyin);
+      if (yyparse() != 0 || ferror(yyin) || ParseError == True) {
+        status = EXIT_FAILURE;
+        goto release;
       }
 
-      // release memory
+      if ((fptmp = tmpfile()) == (FILE *)NULL) {
+        fprintf(stderr, "Can not create temporary file\n");
+        status = EXIT_FAILURE;
+        goto release;
+      }
+
+      SysidA = 0;
+      SysidC = 0;
+      SysidJ = 0;
+      SysidG = 0;
+      SysidP = 0;
+
+      {
+        TCELLPNT unit;
+        Boolean has_module = False;
+        HasPackages = False;
+        for (unit = ParseTreeTop; unit != NULLCELL; unit = NextCell(unit)) {
+          if (CellType(unit) == T_PACKAGE)
+            HasPackages = True;
+          else if (CellType(unit) == T_MODULE)
+            has_module = True;
+        }
+        if (HasPackages == True && has_module == False) {
+          fprintf(stderr, "Supply the package and a module in the same input.\n");
+          status = EXIT_FAILURE;
+          goto release;
+        }
+      }
+
+      // PASS1: generate code
+      fprintfVHDL(fptmp, True, ParseTreeTop, NULLSIG, CommentListTop, NULLCMP,
+                  0, &flag0, &flag1, &flag2, &flag3, &flag4, &flag5);
+      if (ParseError == True) {
+        status = EXIT_FAILURE;
+        goto release;
+      }
+      if (fflush(fptmp) != 0 || ferror(fptmp) ||
+          fseek(fptmp, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "Can not prepare temporary translation of %s\n",
+                argv[argctr]);
+        status = EXIT_FAILURE;
+        goto release;
+      }
+
+      // PASS2: sort lines
+      while (getline(&linebuf, &linecap, fptmp) != -1) {
+        if (linebuf[0] != '\0' && !strcmp(linebuf + 1, REGION_MARK))
+          linetype = linebuf[0];
+        else
+          lastline = RegisterLine(lastline, linebuf, linetype);
+      }
+      if (ferror(fptmp) || !feof(fptmp)) {
+        fprintf(stderr, "Can not read temporary translation of %s\n",
+                argv[argctr]);
+        status = EXIT_FAILURE;
+        goto release;
+      }
+
+      // Reuse the temporary file for the ordered output.
+      if (fseek(fptmp, 0, SEEK_SET) != 0 || ftruncate(fileno(fptmp), 0) != 0) {
+        fprintf(stderr, "Can not reset temporary translation of %s\n",
+                argv[argctr]);
+        status = EXIT_FAILURE;
+        goto release;
+      }
+
+      fprintf(fptmp, "-- Converted from %s\n", argv[argctr]);
+      fprintf(fptmp, "-- by %s\n", TITLE);
+
+      while (fprintfLine(fptmp, LineListTop, REGION_HEAD) == True) {
+        fprintfLine(fptmp, LineListTop, REGION_IO);  // I/O declaration
+        fprintfLine(fptmp, LineListTop, REGION_SEP); // separators
+        fprintfLine(fptmp, LineListTop, REGION_DEF); // definitions
+        fprintf(fptmp, "begin\n");
+        fprintfLine(fptmp, LineListTop, REGION_BODY); // body
+      }
+
+      fprintfComment(fptmp, CommentListTop, INT_MAX, 0);
+
+      if (fflush(fptmp) != 0 || ferror(fptmp) ||
+          fseek(fptmp, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "Can not prepare ordered translation of %s\n",
+                argv[argctr]);
+        status = EXIT_FAILURE;
+        goto release;
+      }
+
+      // Check the opened output before truncating, including aliases of input.
+      if ((fpout = fopen(outfname, "a")) == (FILE *)NULL) {
+        fprintf(stderr, "Can not open output file %s\n", outfname);
+        status = EXIT_FAILURE;
+        goto release;
+      }
+      if (fstat(fileno(fpout), &output) != 0 ||
+          (input.st_dev == output.st_dev && input.st_ino == output.st_ino) ||
+          ftruncate(fileno(fpout), 0) != 0) {
+        fprintf(stderr, "Can not overwrite output file %s\n", outfname);
+        status = EXIT_FAILURE;
+        fclose(fpout);
+        goto release;
+      }
+
+      if (copyVHDL(fptmp, fpout, &linebuf, &linecap) == False) {
+        fprintf(stderr, "Can not copy translation to %s\n", outfname);
+        status = EXIT_FAILURE;
+      }
+      if (fclose(fpout) != 0) {
+        fprintf(stderr, "Can not write output file %s\n", outfname);
+        status = EXIT_FAILURE;
+      }
+
+    release:
+      if (fptmp != (FILE *)NULL)
+        fclose(fptmp);
+      free(linebuf);
+      fclose(yyin);
       free(outfname);
       FreeTree(ParseTreeTop);
       FreeSigList(SigListTop);
@@ -4139,6 +4647,6 @@ Boolean RegisterSignal(SIGLIST *top, TCELLPNT inpsig, Boolean issig,
     getchar();
     #endif
 
-    exit(0);
+    return (status);
   }
 // end of file

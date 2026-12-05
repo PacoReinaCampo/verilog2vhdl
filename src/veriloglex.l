@@ -49,42 +49,16 @@ int yywrap(void)
 }
 
 %}
+
+%option case-sensitive noinput nounput nodefault
+
 %%
-"//".*[\n]+     { RegisterComment(CommentListTop, yytext, &yylexlinenum); }
-\n[\n]+         { RegisterComment(CommentListTop, yytext, &yylexlinenum); }
-\n              { yylexlinenum++; }
-"/*"            { // read file until "*/" is detected.
-                int ch1, ch2;
-                char *buf1, *buf2;
-                ch1  = input();
-                buf1 = (char *)malloc(sizeof (char) * 4);
-                sprintf(buf1, "/*%c", (char)ch1);
-                for (;;) {
-                  if ((ch2 = input()) == EOF)
-                    break;
-                  buf2 = buf1;
-                  buf1 = (char *)malloc(sizeof (char) * (strlen(buf2) + 2));
-                  sprintf(buf1, "%s%c", buf2, (char)ch2);
-                  free(buf2);
-                  if (ch1 == '*' && ch2 == '/')  break;
-                  else              ch1 = ch2;
-                }
-
-                for (; ch2 != EOF;) {  // detect LFs
-                  ch1 = input();
-                  if (ch1 != '\n') {
-                    unput(ch1);
-                    break;
-                  }
-                  buf2 = buf1;
-                  buf1 = (char *)malloc(sizeof (char) * (strlen(buf2) + 2));
-                  sprintf(buf1, "%s\n", buf2);
-                  free(buf2);
-                }
-
-                RegisterComment(CommentListTop, buf1, &yylexlinenum);
-                free(buf1);
-              }
+"//"[^\r\n]*(\r?\n)*  { RegisterComment(CommentListTop, yytext, &yylexlinenum); }
+(\r?\n){2,}          { RegisterComment(CommentListTop, yytext, &yylexlinenum); }
+\r?\n                { yylexlinenum++; }
+[ \t\r\f\v]+         { }
+"/*"([^*]|\*+[^*/])*\*+"/"(\r?\n)*  { RegisterComment(CommentListTop, yytext, &yylexlinenum); }
+"/*"                  { yyerror("$Unterminated block comment."); return(YYUNDEF); }
 
 `celldefine                                                               {yylval = MallocTcell(T_CELLDEFINE, NULLSTR, yylexlinenum); return(T_CELLDEFINE);}
 `define                                                                   {yylval = MallocTcell(T_DEFINE, NULLSTR, yylexlinenum); return(T_DEFINE);}
@@ -98,7 +72,7 @@ int yywrap(void)
 `timescale                                                                {yylval = MallocTcell(T_TIMESCALE, NULLSTR, yylexlinenum); return(T_TIMESCALE);}
 `undef                                                                    {yylval = MallocTcell(T_UNDEF, NULLSTR, yylexlinenum); return(T_UNDEF);}
 
-always                                                                    {yylval = MallocTcell(T_ALWAYS, NULLSTR, yylexlinenum); return(T_ALWAYS);}
+always|always_ff                                                          {yylval = MallocTcell(T_ALWAYS, NULLSTR, yylexlinenum); return(T_ALWAYS);}
 and                                                                       {yylval = MallocTcell(T_GATE_AND, NULLSTR, yylexlinenum); return(T_GATE_AND);}
 assign                                                                    {yylval = MallocTcell(T_ASSIGN, NULLSTR, yylexlinenum); return(T_ASSIGN);}
 automatic                                                                 {yylval = MallocTcell(T_AUTOMATIC, NULLSTR, yylexlinenum); return(T_AUTOMATIC);}
@@ -121,7 +95,7 @@ forever                                                                   {yylva
 function                                                                  {yylval = MallocTcell(T_FUNCTION, NULLSTR, yylexlinenum); return(T_FUNCTION);}
 generate                                                                  {yylval = MallocTcell(T_GENERATE, NULLSTR, yylexlinenum); return(T_GENERATE);}
 if                                                                        {yylval = MallocTcell(T_IF, NULLSTR, yylexlinenum); return(T_IF);}
-initial|always_comb                                                       {yylval = MallocTcell(T_INITIAL, NULLSTR, yylexlinenum); return(T_INITIAL);}
+initial                                                                   {yylval = MallocTcell(T_INITIAL, NULLSTR, yylexlinenum); return(T_INITIAL);}
 inout                                                                     {yylval = MallocTcell(T_INOUT, NULLSTR, yylexlinenum); return(T_INOUT);}
 input                                                                     {yylval = MallocTcell(T_INPUT, NULLSTR, yylexlinenum); return(T_INPUT);}
 integer|time|real|realtime                                                {yylval = MallocTcell(T_INTEGER, NULLSTR, yylexlinenum); return(T_INTEGER);}
@@ -133,9 +107,14 @@ nor                                                                       {yylva
 not                                                                       {yylval = MallocTcell(T_GATE_NOT, NULLSTR, yylexlinenum); return(T_GATE_NOT);}
 or                                                                        {yylval = MallocTcell(T_GATE_OR, NULLSTR, yylexlinenum); return(T_GATE_OR);}
 output                                                                    {yylval = MallocTcell(T_OUTPUT, NULLSTR, yylexlinenum); return(T_OUTPUT);}
+package                                                                   {yylval = MallocTcell(T_PACKAGE, NULLSTR, yylexlinenum); return(T_PACKAGE);}
+endpackage                                                                {yylval = MallocTcell(T_ENDPACKAGE, NULLSTR, yylexlinenum); return(T_ENDPACKAGE);}
+import                                                                    {yylval = MallocTcell(T_IMPORT, NULLSTR, yylexlinenum); return(T_IMPORT);}
+::                                                                        {yylval = MallocTcell(T_SCOPE, NULLSTR, yylexlinenum); return(T_SCOPE);}
 parameter|defparam|localparam|specparam                                   {yylval = MallocTcell(T_PARAMETER, NULLSTR, yylexlinenum); return(T_PARAMETER);}
 posedge                                                                   {yylval = MallocTcell(T_POSEDGE, NULLSTR, yylexlinenum); return(T_POSEDGE);}
-reg|genvar|event                                                          {yylval = MallocTcell(T_REG, NULLSTR, yylexlinenum); return(T_REG);}
+genvar                                                                    {yylval = MallocTcell(T_GENVAR, NULLSTR, yylexlinenum); return(T_GENVAR);}
+reg|event                                                                 {yylval = MallocTcell(T_REG, NULLSTR, yylexlinenum); return(T_REG);}
 repeat                                                                    {yylval = MallocTcell(T_REPEAT, NULLSTR, yylexlinenum); return(T_REPEAT);}
 signed                                                                    {yylval = MallocTcell(T_SIGNED, NULLSTR, yylexlinenum); return(T_SIGNED);}
 task                                                                      {yylval = MallocTcell(T_TASK, NULLSTR, yylexlinenum); return(T_TASK);}
@@ -145,7 +124,7 @@ wire|logic|bit|wor|wand|supply0|supply1|tri0|tri1|tri|trior|triand|trireg {yylva
 xnor                                                                      {yylval = MallocTcell(T_GATE_XNOR, NULLSTR, yylexlinenum); return(T_GATE_XNOR);}
 xor                                                                       {yylval = MallocTcell(T_GATE_XOR, NULLSTR, yylexlinenum); return(T_GATE_XOR);}
 
-$time|$stime|$realtime                                                    {yylval = MallocTcell(T_TIME, NULLSTR, yylexlinenum); return(T_TIME);}
+\$time|\$stime|\$realtime                                                    {yylval = MallocTcell(T_TIME, NULLSTR, yylexlinenum); return(T_TIME);}
 "!="|"!=="                                                                {yylval = MallocTcell(T_LOGIC_NEQ, NULLSTR, yylexlinenum); return(T_LOGIC_NEQ);}
 !                                                                         {yylval = MallocTcell(T_LOGIC_NOT, NULLSTR, yylexlinenum); return(T_LOGIC_NOT);}
 "&&"                                                                      {yylval = MallocTcell(T_LOGIC_AND, NULLSTR, yylexlinenum); return(T_LOGIC_AND);}
@@ -156,7 +135,7 @@ $time|$stime|$realtime                                                    {yylva
 "~|"                                                                      {yylval = MallocTcell(T_NOR, NULLSTR, yylexlinenum); return(T_NOR);}
 ~                                                                         {yylval = MallocTcell(T_NOT, NULLSTR, yylexlinenum); return(T_NOT);}
 "^"                                                                       {yylval = MallocTcell(T_XOR, NULLSTR, yylexlinenum); return(T_XOR);}
-"~^"                                                                      {yylval = MallocTcell(T_XNOR, NULLSTR, yylexlinenum); return(T_XNOR);}
+"~^"|"^~"                                                                      {yylval = MallocTcell(T_XNOR, NULLSTR, yylexlinenum); return(T_XNOR);}
 "<<"|"<<<"                                                                {yylval = MallocTcell(T_LSHIFT, NULLSTR, yylexlinenum); return(T_LSHIFT);}
 "<="                                                                      {yylval = MallocTcell(T_GE, NULLSTR, yylexlinenum); return(T_GE);}
 "<"                                                                       {yylval = MallocTcell(T_GT, NULLSTR, yylexlinenum); return(T_GT);}
@@ -187,30 +166,36 @@ $time|$stime|$realtime                                                    {yylva
 #`                                                                        {yylval = MallocTcell(T_GENERIC_ID, NULLSTR, yylexlinenum); return(T_GENERIC_ID);}
 ->                                                                        {yylval = MallocTcell(T_ARROW, NULLSTR, yylexlinenum); return(T_ARROW);}
 
-[A-Za-z_][A-Za-z0-9_"$"]*                                                 {yylval = MallocTcell(T_ID, yytext, yylexlinenum); return(T_ID);}
-"\""[^\n]*"\""                                                            {yylval = MallocTcell(T_SENTENCE, yytext, yylexlinenum); return(T_SENTENCE);}
+always_comb|always_latch                                                  {yylval = MallocTcell(T_ALWAYS_IMPLICIT, NULLSTR, yylexlinenum); return(T_ALWAYS_IMPLICIT);}
+[A-Za-z_][A-Za-z0-9_$]*::[A-Za-z_][A-Za-z0-9_$]*                           {yylval = MallocTcell(T_ID, yytext, yylexlinenum); return(T_ID);}
+\$[A-Za-z_][A-Za-z0-9_$]*                                                 {yylval = MallocTcell(T_ID, yytext + 1, yylexlinenum); return(T_ID);}
+`[A-Za-z_][A-Za-z0-9_$]*                                                   {yylval = MallocTcell(T_ID, yytext + 1, yylexlinenum); return(T_ID);}
+[A-Za-z_][A-Za-z0-9_$]*                                                 {yylval = MallocTcell(T_ID, yytext, yylexlinenum); return(T_ID);}
+\"([^"\\\r\n]|\\[^\r\n])*\"                                                            {yylval = MallocTcell(T_SENTENCE, yytext, yylexlinenum); return(T_SENTENCE);}
 
-[0-9.]+                                                                   {yylval = MallocTcell(T_NATDIGIT, yytext, yylexlinenum); return(T_NATDIGIT);}
+[0-9][0-9_]*(\.[0-9][0-9_]*)?                                                       {yylval = MallocTcell(T_NATDIGIT, yytext, yylexlinenum); return(T_NATDIGIT);}
 
-'b[0-1XxZz?_]+                                                            {yylval = MallocTcell(T_BINDIGIT, yytext, yylexlinenum); return(T_BINDIGIT);}
-'o[0-7]+                                                                  {yylval = MallocTcell(T_OCTDIGIT, yytext, yylexlinenum); return(T_OCTDIGIT);}
-'d[0-9]+                                                                  {yylval = MallocTcell(T_DECDIGIT, yytext, yylexlinenum); return(T_DECDIGIT);}
-'h[A-Fa-fXxZz0-9?_]+                                                      {yylval = MallocTcell(T_HEXDIGIT, yytext, yylexlinenum); return(T_HEXDIGIT);}
+'[bB][01XxZz?][01XxZz?_]*                                                    {yylval = MallocTcell(T_BINDIGIT, yytext, yylexlinenum); return(T_BINDIGIT);}
+'[oO][0-7XxZz?][0-7XxZz?_]*                                                   {yylval = MallocTcell(T_OCTDIGIT, yytext, yylexlinenum); return(T_OCTDIGIT);}
+'[dD]([0-9][0-9_]*|[XxZz?]_*)                                                 {yylval = MallocTcell(T_DECDIGIT, yytext, yylexlinenum); return(T_DECDIGIT);}
+'[hH][A-Fa-fXxZz0-9?][A-Fa-fXxZz0-9?_]*                                      {yylval = MallocTcell(T_HEXDIGIT, yytext, yylexlinenum); return(T_HEXDIGIT);}
 
-[0-9]+'b[0-1XxZz?_]+                                                      {yylval = MallocTcell(T_WIDTH_BINDIGIT, yytext, yylexlinenum); return(T_WIDTH_BINDIGIT);}
-[0-9]+'o[0-7_]+                                                           {yylval = MallocTcell(T_WIDTH_OCTDIGIT, yytext, yylexlinenum); return(T_WIDTH_OCTDIGIT);}
-[0-9]+'d[0-9_]+                                                           {yylval = MallocTcell(T_WIDTH_DECDIGIT, yytext, yylexlinenum); return(T_WIDTH_DECDIGIT);}
-[0-9]+'h[A-Fa-fXxZz0-9?_]+                                                {yylval = MallocTcell(T_WIDTH_HEXDIGIT, yytext, yylexlinenum); return(T_WIDTH_HEXDIGIT);}
+[0-9][0-9_]*'[bB][01XxZz?][01XxZz?_]*                                              {yylval = MallocTcell(T_WIDTH_BINDIGIT, yytext, yylexlinenum); return(T_WIDTH_BINDIGIT);}
+[0-9][0-9_]*'[oO][0-7XxZz?][0-7XxZz?_]*                                            {yylval = MallocTcell(T_WIDTH_OCTDIGIT, yytext, yylexlinenum); return(T_WIDTH_OCTDIGIT);}
+[0-9][0-9_]*'[dD]([0-9][0-9_]*|[XxZz?]_*)                                          {yylval = MallocTcell(T_WIDTH_DECDIGIT, yytext, yylexlinenum); return(T_WIDTH_DECDIGIT);}
+[0-9][0-9_]*'[hH][A-Fa-fXxZz0-9?][A-Fa-fXxZz0-9?_]*                                {yylval = MallocTcell(T_WIDTH_HEXDIGIT, yytext, yylexlinenum); return(T_WIDTH_HEXDIGIT);}
 
-[A-Za-z_][A-Za-z0-9_"$"]+'b[0-1XxZz?_]+                                   {yylval = MallocTcell(T_PARAMETER_BINDIGIT, yytext, yylexlinenum); return(T_PARAMETER_BINDIGIT);}
-[A-Za-z_][A-Za-z0-9_"$"]+'o[0-7_]+                                        {yylval = MallocTcell(T_PARAMETER_OCTDIGIT, yytext, yylexlinenum); return(T_PARAMETER_OCTDIGIT);}
-[A-Za-z_][A-Za-z0-9_"$"]+'d[0-9_]+                                        {yylval = MallocTcell(T_PARAMETER_DECDIGIT, yytext, yylexlinenum); return(T_PARAMETER_DECDIGIT);}
-[A-Za-z_][A-Za-z0-9_"$"]+'h[A-Fa-fXxZz0-9?_]+                             {yylval = MallocTcell(T_PARAMETER_HEXDIGIT, yytext, yylexlinenum); return(T_PARAMETER_HEXDIGIT);}
+[A-Za-z_][A-Za-z0-9_$]*'[bB][01XxZz?][01XxZz?_]*                           {yylval = MallocTcell(T_PARAMETER_BINDIGIT, yytext, yylexlinenum); return(T_PARAMETER_BINDIGIT);}
+[A-Za-z_][A-Za-z0-9_$]*'[oO][0-7XxZz?][0-7XxZz?_]*                         {yylval = MallocTcell(T_PARAMETER_OCTDIGIT, yytext, yylexlinenum); return(T_PARAMETER_OCTDIGIT);}
+[A-Za-z_][A-Za-z0-9_$]*'[dD]([0-9][0-9_]*|[XxZz?]_*)                       {yylval = MallocTcell(T_PARAMETER_DECDIGIT, yytext, yylexlinenum); return(T_PARAMETER_DECDIGIT);}
+[A-Za-z_][A-Za-z0-9_$]*'[hH][A-Fa-fXxZz0-9?][A-Fa-fXxZz0-9?_]*             {yylval = MallocTcell(T_PARAMETER_HEXDIGIT, yytext, yylexlinenum); return(T_PARAMETER_HEXDIGIT);}
 
-[0-9]+'b`[A-Za-z_][A-Za-z0-9_"$"]+                                        {yylval = MallocTcell(T_GENERIC_BINDIGIT, yytext, yylexlinenum); return(T_GENERIC_BINDIGIT);}
-[0-9]+'o`[A-Za-z_][A-Za-z0-9_"$"]+                                        {yylval = MallocTcell(T_GENERIC_OCTDIGIT, yytext, yylexlinenum); return(T_GENERIC_OCTDIGIT);}
-[0-9]+'d`[A-Za-z_][A-Za-z0-9_"$"]+                                        {yylval = MallocTcell(T_GENERIC_DECDIGIT, yytext, yylexlinenum); return(T_GENERIC_DECDIGIT);}
-[0-9]+'h`[A-Za-z_][A-Za-z0-9_"$"]+                                        {yylval = MallocTcell(T_GENERIC_HEXDIGIT, yytext, yylexlinenum); return(T_GENERIC_HEXDIGIT);}
+[0-9][0-9_]*'[bB]`[A-Za-z_][A-Za-z0-9_$]*                                        {yylval = MallocTcell(T_GENERIC_BINDIGIT, yytext, yylexlinenum); return(T_GENERIC_BINDIGIT);}
+[0-9][0-9_]*'[oO]`[A-Za-z_][A-Za-z0-9_$]*                                        {yylval = MallocTcell(T_GENERIC_OCTDIGIT, yytext, yylexlinenum); return(T_GENERIC_OCTDIGIT);}
+[0-9][0-9_]*'[dD]`[A-Za-z_][A-Za-z0-9_$]*                                        {yylval = MallocTcell(T_GENERIC_DECDIGIT, yytext, yylexlinenum); return(T_GENERIC_DECDIGIT);}
+[0-9][0-9_]*'[hH]`[A-Za-z_][A-Za-z0-9_$]*                                        {yylval = MallocTcell(T_GENERIC_HEXDIGIT, yytext, yylexlinenum); return(T_GENERIC_HEXDIGIT);}
+
+.                                                                         {fprintf(stderr, "ERROR: in line %d, unexpected character 0x%02X\n", yylexlinenum, (unsigned char)yytext[0]); return(YYUNDEF);}
 
 %%
 // end of file
